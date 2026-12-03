@@ -305,7 +305,8 @@ static int switch_to_shell(void) {
             return -1;
         }
         OWE_WARN("shell handoff failed, keeping the renderer for the still");
-        app->shell_retry_at_ms = now + 30000;
+        app->shell_retry_at_ms =
+            now + (now < app->shell_start_until_ms ? SHELL_START_RETRY_MS : 30000);
         return -1;
     }
     app->shell_retry_at_ms = 0;

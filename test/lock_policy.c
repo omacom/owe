@@ -324,10 +324,19 @@ int main(void) {
     strcpy(g_app.source_kind, "still");
     shell_plugin_fail = true;
     int calls = shell_plugin_calls;
+    int64_t before = monotonic_ms();
     owed_app_apply_policy();
-    CHECK(shell_plugin_calls == calls + 1 && g_app.shell_retry_at_ms > 0);
+    CHECK(shell_plugin_calls == calls + 1 && g_app.shell_retry_at_ms >= before + 25000);
     owed_app_apply_policy();
     CHECK(shell_plugin_calls == calls + 1);
+    /* During the startup window, a failed re-enable retries at 1 s instead of 30 s. */
+    g_app.shell_retry_at_ms = 0;
+    g_app.shell_start_until_ms = monotonic_ms() + SHELL_START_WAIT_MS;
+    before = monotonic_ms();
+    owed_app_apply_policy();
+    CHECK(shell_plugin_calls == calls + 2 && g_app.shell_retry_at_ms > before &&
+          g_app.shell_retry_at_ms <= before + SHELL_START_RETRY_MS + 500);
+    g_app.shell_start_until_ms = 0;
     shell_plugin_fail = false;
     g_app.shell_retry_at_ms = 0;
     owed_app_apply_policy();

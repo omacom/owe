@@ -5,6 +5,7 @@
 #include <unistd.h>
 
 #include "config.h"
+#include "shell.h"
 #include "strutil.h"
 #include "xdg.h"
 
@@ -148,6 +149,17 @@ static void test_theme_loop_for(void) {
     rmdir(dir);
 }
 
+static void test_shell_reply_accepted(void) {
+    CHECK(owed_shell_reply_accepted("ok"), "ok is accepted");
+    CHECK(owed_shell_reply_accepted("ok\n"), "ok with newline is accepted");
+    CHECK(owed_shell_reply_accepted(" ok \r\n"), "ok with whitespace is accepted");
+    CHECK(owed_shell_reply_accepted(""), "empty reply is accepted");
+    CHECK(owed_shell_reply_accepted(NULL), "null reply is accepted");
+    CHECK(!owed_shell_reply_accepted("unknown"), "unknown is rejected");
+    CHECK(!owed_shell_reply_accepted("unknown\n"), "unknown with newline is rejected");
+    CHECK(!owed_shell_reply_accepted("error"), "error is rejected");
+}
+
 int main(void) {
     test_kind();
     test_trim();
@@ -155,6 +167,7 @@ int main(void) {
     test_config_load();
     test_config_multiline();
     test_theme_loop_for();
+    test_shell_reply_accepted();
     if (failures == 0) {
         printf("all unit tests passed\n");
         return 0;
