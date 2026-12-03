@@ -232,3 +232,52 @@ if [[ ! -e $XDG_RUNTIME_DIR/shell-up ]]; then echo 'omarchy-shell is not running
         finally:
             process.terminate()
             process.wait(timeout=8)
+
+# If setPluginEnabled replies "unknown" (with exit 0) while the shell's plugin
+# scan is still running after a prepared intro, owed must not treat it as
+# accepted; it retries during startup until the shell answers "ok".
+with tempfile.TemporaryDirectory(prefix='owe-start-') as directory:
+    root, env = stage(directory, 'still.png', '''#!/bin/bash
+echo "$*" >> "$XDG_RUNTIME_DIR/shell-calls"
+case "$*" in
+  "background setSuspended "*)
+    echo 'Target not found.' >&2
+    exit 1
+    ;;
+  "shell setPluginEnabled omarchy.background false")
+    echo disabled > "$XDG_RUNTIME_DIR/bg-plugin"
+    echo ok
+    exit 0
+    ;;
+  "shell setPluginEnabled omarchy.background true")
+    n=0
+    [[ -f $XDG_RUNTIME_DIR/enable-tries ]] && n=$(<"$XDG_RUNTIME_DIR/enable-tries")
+    n=$((n + 1))
+    echo "$n" > "$XDG_RUNTIME_DIR/enable-tries"
+    if (( n <= 2 )); then
+      echo unknown
+      exit 0
+    fi
+    echo enabled > "$XDG_RUNTIME_DIR/bg-plugin"
+    echo ok
+    exit 0
+    ;;
+esac
+exit 1
+''')
+    with (root / 'daemon.log').open('w') as log:
+        process = subprocess.Popen([str(root / 'owed'), '--prepare-intro', str(root / 'intro.mp4')], env=env, stdout=log, stderr=log)
+        try:
+            wait(lambda: (root / 'owe/owed.sock').exists(), 4, lambda: (root / 'daemon.log').read_text())
+            reply = call(root / 'owe/owed.sock', 'intro', path=str(root / 'intro.mp4'), start='first-frame')
+            assert reply['status'] == 'ok', reply
+            wait(lambda: (root / 'bg-plugin').exists(), 4, lambda: (root / 'daemon.log').read_text())
+            assert (root / 'bg-plugin').read_text().strip() == 'disabled'
+            wait(lambda: not call(root / 'owe/owed.sock', 'intro-status')['running'], 4, lambda: (root / 'daemon.log').read_text())
+            wait(lambda: call(root / 'owe/owed.sock', 'status').get('engine') == 'shell', 8, lambda: (root / 'daemon.log').read_text())
+            assert (root / 'bg-plugin').read_text().strip() == 'enabled', (root / 'daemon.log').read_text()
+            assert int((root / 'enable-tries').read_text().strip()) >= 3, (root / 'shell-calls').read_text()
+            print('a boot intro retries setPluginEnabled after unknown until ok')
+        finally:
+            process.terminate()
+            process.wait(timeout=8)
