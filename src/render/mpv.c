@@ -118,6 +118,35 @@ static bool cuda_interop_only(const char *vendor) {
     return vendor && strstr(vendor, "NVIDIA");
 }
 
+static bool nouveau_chipset_token(const char *s) {
+    int digits = 0;
+    if (!s || s[0] != 'N' || s[1] != 'V') {
+        return false;
+    }
+    s += 2;
+    while ((*s >= '0' && *s <= '9') || (*s >= 'A' && *s <= 'F')) {
+        digits++;
+        s++;
+    }
+    return (digits == 2 || digits == 3) && (*s == '\0' || *s == ' ' || *s == '(');
+}
+
+/* Current Mesa reports GL_VENDOR="Mesa" and identifies Gallium Nouveau only in
+ * GL_RENDERER (e.g. "NVE7", "NV137", or "Gallium 0.4 on NVE7"). */
+static bool nouveau_gl(const char *vendor, const char *renderer) {
+    if (vendor && strstr(vendor, "nouveau")) {
+        return true;
+    }
+    if (!vendor || !renderer || !strstr(vendor, "Mesa")) {
+        return false;
+    }
+    if (strstr(renderer, "nouveau") || nouveau_chipset_token(renderer)) {
+        return true;
+    }
+    const char *on = strstr(renderer, " on ");
+    return on && nouveau_chipset_token(on + 4);
+}
+
 /* auto-safe tries Vulkan and NVDEC before VA-API, and their copy modes after
  * it. On Intel and AMD only VA-API decodes on the GPU that renders, so a
  * failed VA-API fell through to nvdec-copy, which wakes the NVIDIA GPU of a
@@ -129,7 +158,7 @@ static bool cuda_interop_only(const char *vendor) {
 static const char *default_hwdec(const char *vendor, const char *renderer) {
     if (vaapi_interop_only(vendor, renderer)) return "vaapi,vaapi-copy";
     if (cuda_interop_only(vendor)) return "nvdec,nvdec-copy";
-    if (vendor && strstr(vendor, "nouveau")) return "no";
+    if (nouveau_gl(vendor, renderer)) return "no";
     return "auto-safe";
 }
 
