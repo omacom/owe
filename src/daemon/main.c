@@ -241,11 +241,11 @@ static int daemon_poll_timeout_ms(int64_t now, int64_t tick_ms, bool have_job,
     int timeout = -1;
     if ((g_app.intro_active && (g_app.intro_phase == OWE_INTRO_PREPARING ||
                                 (!g_app.intro_shown && !g_app.intro_renderer_lost))) ||
-        g_app.handoff_pending || g_app.transition_release_pending) {
-        return 16;
-    }
-    if (have_job || g_app.media_pending || g_app.intro_active ||
+        g_app.handoff_pending || g_app.transition_release_pending ||
         owed_supervisor_starting(g_app.supervisor)) {
+        return 5;
+    }
+    if (have_job || g_app.media_pending || g_app.intro_active) {
         return 200;
     }
     if (need_periodic_tick()) {
@@ -679,7 +679,7 @@ done:
 
 static int warm_renderer(bool startup) {
     owed_app_t *app = &g_app;
-    owed_app_refresh_monitors_if_idle();
+    if (!startup) owed_app_refresh_monitors_if_idle();
     if (!app->supervisor || app->intro_active ||
         (startup ? app->engine != OWE_ENGINE_NONE :
                    (app->engine != OWE_ENGINE_SHELL || app->shell_enabled != 1)) ||
@@ -968,18 +968,21 @@ void owed_app_poll_intro(void) {
         return;
     }
     if (app->intro_release_first) {
-        /* At login the shell's cover hides the desktop until the intro
-         * moves, so the shell can let go of its still before the first frame.
-         * The clip then starts once the shell is free to reveal it, rather
-         * than playing its opening under the cover while the shell is busy. */
-        if (activate_renderer() != 0) {
-            intro_handoff_wait();
-            return;
+        if (!app->intro_hold) {
+            /* At login the shell's cover hides the desktop until the intro
+             * moves, so the shell can let go of its still before the first frame.
+             * The clip then starts once the shell is free to reveal it, rather
+             * than playing its opening under the cover while the shell is busy. */
+            if (activate_renderer() != 0) {
+                intro_handoff_wait();
+                return;
+            }
+            intro_handoff_done();
         }
-        intro_handoff_done();
+        /* A held login intro stays paused on frame 1 until intro-play, so it
+         * can draw frame 1 immediately in parallel with shell startup without
+         * losing opening frames behind the cover. */
         app->intro_release_first = 0;
-        /* A held intro shows its first frame, paused, until the shell has
-         * finished covering the login and asks it to play. */
         if (owed_supervisor_send(app->supervisor, app->intro_hold ? "{\"cmd\":\"intro-hold\"}" : "{\"cmd\":\"intro-start\"}",
                                  reply, sizeof(reply)) != 0 ||
             !owe_json_ok(reply)) {
@@ -1726,21 +1729,30 @@ int main(int argc, char **argv) {
             OWE_WARN("Cannot load config at %s, using defaults", config_path);
         }
     }
-    owed_transcode_set_cache_limit(g_app.config.cache_max_mb);
-    owed_transcode_cleanup_cache();
-
     g_app.supervisor = owed_supervisor_new(socket_path);
     g_app.policy = owed_policy_new();
     g_app.watch = owed_watch_new();
-    g_app.hypr = owed_hypr_new();
-    g_app.power = owed_power_new();
     if (!g_app.supervisor || !g_app.policy || !g_app.watch) {
         OWE_ERROR("daemon init failed");
         return 1;
     }
+    bool have_bg = owed_watch_resolve_current(resolved, sizeof(resolved)) == 0;
+    bool prewarmed = false;
+    if (have_bg && startup_intro && *startup_intro &&
+        owe_kind_from_path(resolved) == OWE_KIND_STILL) {
+        /* Spawn owe-render before Hyprland IPC queries and cache cleanup so
+         * Wayland/EGL/libmpv initialization overlaps daemon startup. */
+        prewarmed = owed_supervisor_prewarm(g_app.supervisor) == 0;
+    }
+    owed_transcode_set_cache_limit(g_app.config.cache_max_mb);
+    owed_transcode_cleanup_cache();
+
+    g_app.hypr = owed_hypr_new();
+    g_app.power = owed_power_new();
     g_app.ipc = owed_ipc_new(socket_path);
     if (!g_app.ipc) {
         OWE_ERROR("ipc init failed");
+        if (prewarmed) owed_supervisor_stop(g_app.supervisor);
         return 1;
     }
     g_app.engine = OWE_ENGINE_NONE;
@@ -1748,16 +1760,23 @@ int main(int argc, char **argv) {
     g_app.shell_start_until_ms = monotonic_ms() + SHELL_START_WAIT_MS;
     owed_policy_recompute(g_app.policy);
 
-    if (owed_watch_resolve_current(resolved, sizeof(resolved)) == 0) {
+    if (have_bg) {
         /* Decode offscreen while Quickshell builds its desktop. The shell
          * keeps its own still until it asks for the intro. */
-        if (startup_intro && *startup_intro && owe_kind_from_path(resolved) == OWE_KIND_STILL) {
+        if (startup_intro && *startup_intro && owe_kind_from_path(resolved) == OWE_KIND_STILL &&
+            !(g_app.hypr && owed_hypr_animations_off(g_app.hypr))) {
             if (prepare_intro(startup_intro, true) == 0) {
                 g_app.login_intro_until_ms = monotonic_ms() + LOGIN_INTRO_WAIT_MS;
                 copy_path(g_app.login_intro_still, sizeof(g_app.login_intro_still), resolved);
                 OWE_INFO("login intro prepared, the shell keeps the still until it asks");
-            } else
+            } else {
+                if (prewarmed && !owed_supervisor_starting(g_app.supervisor)) {
+                    owed_supervisor_stop(g_app.supervisor);
+                }
                 OWE_WARN("startup intro preparation failed: %s", startup_intro);
+            }
+        } else if (prewarmed) {
+            owed_supervisor_stop(g_app.supervisor);
         }
         owed_app_on_background_changed(resolved);
     } else {

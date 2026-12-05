@@ -7,6 +7,8 @@ struct owed_supervisor;
 struct owed_supervisor *owed_supervisor_new(const char *daemon_socket);
 void owed_supervisor_free(struct owed_supervisor *s);
 
+/* Spawns the renderer without waiting for its socket so daemon init can overlap. */
+int owed_supervisor_prewarm(struct owed_supervisor *s);
 /* Returns 0 when the renderer has its socket, 1 while a slow renderer still
  * starts, and -1 on failure. */
 int owed_supervisor_ensure_running(struct owed_supervisor *s);
