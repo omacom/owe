@@ -45,6 +45,7 @@ struct owed_supervisor {
     int64_t started;
     /* Set while a renderer that missed RENDER_START_MS can still start. */
     int64_t late_until;
+    bool prewarming;
 };
 
 static int64_t monotonic_ms(void) {
@@ -136,6 +137,20 @@ static int late_start_ready(struct owed_supervisor *s) {
     return 0;
 }
 
+int owed_supervisor_prewarm(struct owed_supervisor *s) {
+    if (!s || s->child > 0) return 0;
+    if (spawn_render(s) != 0) {
+        OWE_ERROR("failed to spawn owe-render");
+        return -1;
+    }
+    s->restarts++;
+    s->started = monotonic_ms();
+    s->next_restart = s->started + 2000;
+    s->prewarming = true;
+    OWE_INFO("owe-render spawned pid=%d (restart #%d)", (int)s->child, s->restarts);
+    return 0;
+}
+
 int owed_supervisor_ensure_running(struct owed_supervisor *s) {
     if (!s) {
         return -1;
@@ -143,12 +158,17 @@ int owed_supervisor_ensure_running(struct owed_supervisor *s) {
     if (s->child > 0) {
         pid_t w = waitpid(s->child, NULL, WNOHANG);
         if (w == 0) {
+            if (s->prewarming) {
+                s->prewarming = false;
+                goto wait_socket;
+            }
             if (!s->late_until || late_start_ready(s)) return 0;
             return s->late_until ? 1 : -1;
         }
         if (w < 0 && errno != ECHILD) return -1;
         s->child = 0;
         s->late_until = 0;
+        s->prewarming = false;
     }
     if (monotonic_ms() < s->next_restart) return -1;
     s->next_restart = monotonic_ms() + 2000;
@@ -159,6 +179,7 @@ int owed_supervisor_ensure_running(struct owed_supervisor *s) {
     s->restarts++;
     OWE_INFO("owe-render spawned pid=%d (restart #%d)", (int)s->child, s->restarts);
     s->started = monotonic_ms();
+wait_socket:
     while (monotonic_ms() < s->started + RENDER_START_MS) {
         if (waitpid(s->child, NULL, WNOHANG) == s->child) {
             s->child = 0;
@@ -168,7 +189,7 @@ int owed_supervisor_ensure_running(struct owed_supervisor *s) {
             OWE_INFO("owe-render ready after %lld ms", (long long)(monotonic_ms() - s->started));
             return 0;
         }
-        usleep(50000);
+        usleep(5000);
     }
     OWE_WARN("owe-render has no socket after %d ms, the main loop waits for it until %d ms",
              RENDER_START_MS, RENDER_LATE_MS);
