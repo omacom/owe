@@ -183,10 +183,32 @@ int main(int argc, char **argv) {
     while (g_app.running) {
         int max_w = 0;
         int max_h = 0;
-        if (owe_wayland_dispatch_pending(g_app.wl) < 0) break;
-        if (!g_app.feeding) {
-            owe_wayland_render_pending(g_app.wl);
+        int wlfd = owe_wayland_fd(g_app.wl);
+        bool wl_want_write = false;
+        int wl_prepared = 0;
+        for (int tries = 0; tries < 2; tries++) {
+            if (owe_wayland_dispatch_pending(g_app.wl) < 0) {
+                g_app.running = false;
+                break;
+            }
+            if (!g_app.feeding) {
+                owe_wayland_render_pending(g_app.wl);
+            }
+            if (wlfd < 0) {
+                break;
+            }
+            int prep = owe_wayland_prepare_read(g_app.wl, tries == 0, &wl_want_write);
+            if (prep < 0) {
+                OWE_ERROR("wayland prepare_read failed");
+                g_app.running = false;
+                break;
+            }
+            if (prep == 0) {
+                wl_prepared = 1;
+                break;
+            }
         }
+        if (!g_app.running) break;
         owe_wayland_outputs_max_size(g_app.wl, &max_w, &max_h);
         owe_feed_set_target_size(g_app.feed, max_w, max_h);
         if (max_w != g_last_max_w || max_h != g_last_max_h) {
@@ -197,7 +219,6 @@ int main(int argc, char **argv) {
                 g_last_max_h = max_h;
             }
         }
-        int wlfd = owe_wayland_fd(g_app.wl);
         int ipcfd = owe_render_ipc_fd(g_app.ipc);
         int feedfd = owe_feed_fd(g_app.feed);
         int mpvfd = owe_mpv_fd(g_app.mpv);
@@ -205,14 +226,16 @@ int main(int argc, char **argv) {
         int transitionfd = owe_still_fd(g_app.transition);
         struct pollfd pfds[7 + OWE_IPC_MAX_CLIENTS + OWE_FEED_MAX_CLIENTS];
         int n = 0;
+        int wl_pfd_idx = -1;
         int rc;
         bool mpv_ready = false;
         pfds[n].fd = g_sigpipe[0];
         pfds[n].events = POLLIN;
         n++;
         if (wlfd >= 0) {
+            wl_pfd_idx = n;
             pfds[n].fd = wlfd;
-            pfds[n].events = POLLIN;
+            pfds[n].events = POLLIN | (wl_want_write ? POLLOUT : 0);
             n++;
         }
         if (ipcfd >= 0) {
@@ -250,14 +273,24 @@ int main(int argc, char **argv) {
                    (!g_app.feeding && !g_app.preparing &&
                     owe_wayland_has_pending_retry(g_app.wl))) ? 1000 : -1);
         if (rc < 0) {
+            if (wl_prepared) owe_wayland_cancel_read(g_app.wl);
             if (errno == EINTR) {
                 continue;
             }
             OWE_ERROR("poll failed: %s", strerror(errno));
             break;
         }
+        if (wl_prepared) {
+            short wl_revents = wl_pfd_idx >= 0 ? pfds[wl_pfd_idx].revents : 0;
+            bool readable = (wl_revents & (POLLIN | POLLHUP | POLLERR)) != 0;
+            bool writable = (wl_revents & POLLOUT) != 0;
+            if (owe_wayland_finish_read(g_app.wl, readable, writable) != 0) {
+                OWE_ERROR("wayland dispatch failed");
+                g_app.running = false;
+            }
+        }
         for (i = 0; i < n; i++) {
-            if (!(pfds[i].revents & (POLLIN | POLLHUP))) {
+            if (!(pfds[i].revents & (POLLIN | POLLHUP | POLLERR))) {
                 continue;
             }
             if (pfds[i].fd == g_sigpipe[0]) {
@@ -266,11 +299,6 @@ int main(int argc, char **argv) {
                 }
                 g_app.running = false;
                 break;
-            } else if (pfds[i].fd == wlfd) {
-                if (owe_wayland_dispatch(g_app.wl) != 0) {
-                    OWE_ERROR("wayland dispatch failed");
-                    g_app.running = false;
-                }
             } else if (pfds[i].fd == ipcfd) {
                 owe_render_ipc_accept(g_app.ipc);
             } else if (pfds[i].fd == feedfd) {
@@ -282,16 +310,13 @@ int main(int argc, char **argv) {
         if (!g_app.running) break;
         owe_render_ipc_poll_clients(g_app.ipc);
         owe_render_ipc_poll_still(g_app.ipc);
-        if (owe_still_busy(g_app.transition)) {
-            owe_still_poll(g_app.transition);
+        if (owe_still_busy(g_app.transition) && owe_still_poll(g_app.transition) != 0) {
             owe_app_request_render();
         }
         owe_feed_poll_clients(g_app.feed, g_app.mpv);
-        if (!g_app.feeding) {
-            owe_wayland_render_pending(g_app.wl);
-        }
         if (mpvfd >= 0 && mpv_ready && owe_mpv_process_updates(g_app.mpv)) {
             if (g_app.preparing && !owe_mpv_ready(g_app.mpv)) {
+                owe_wayland_outputs_max_size(g_app.wl, &max_w, &max_h);
                 if (owe_mpv_prepare_frame(g_app.mpv, max_w, max_h) == 0)
                     owe_mpv_report_swap(g_app.mpv);
             } else if (g_app.feeding) {
@@ -300,7 +325,6 @@ int main(int argc, char **argv) {
                 }
             } else {
                 owe_app_request_render();
-                owe_wayland_render_pending(g_app.wl);
             }
         }
     }

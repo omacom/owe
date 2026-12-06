@@ -61,6 +61,9 @@ struct wl_display *owe_wayland_display(struct owe_wayland *wl);
 int owe_wayland_fd(struct owe_wayland *wl);
 int owe_wayland_dispatch(struct owe_wayland *wl);
 int owe_wayland_dispatch_pending(struct owe_wayland *wl);
+int owe_wayland_prepare_read(struct owe_wayland *wl, bool allow_retry, bool *want_write);
+void owe_wayland_cancel_read(struct owe_wayland *wl);
+int owe_wayland_finish_read(struct owe_wayland *wl, bool readable, bool writable);
 void owe_wayland_flush(struct owe_wayland *wl);
 
 void owe_wayland_request_render(void *opaque);

@@ -779,7 +779,13 @@ static int render_frame(struct owe_mpv *m, int w, int h, FILE *snapshot) {
             unsigned char *pixels = malloc(count * 4);
             rc = -1;
             if (pixels) {
+                while (glGetError() != GL_NO_ERROR) {}
                 glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+                glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+                glPixelStorei(GL_PACK_ALIGNMENT, 4);
+                glPixelStorei(GL_PACK_ROW_LENGTH, 0);
+                glPixelStorei(GL_PACK_SKIP_PIXELS, 0);
+                glPixelStorei(GL_PACK_SKIP_ROWS, 0);
                 glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
                 for (size_t i = 0; i < count; i++) memmove(pixels + i * 3, pixels + i * 4, 3);
                 if (glGetError() == GL_NO_ERROR && fprintf(snapshot, "P6\n%d %d\n255\n", w, h) > 0 &&

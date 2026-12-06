@@ -2,9 +2,9 @@
 
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #x); exit(1); } } while (0)
 
-struct owe_mpv { bool muted; bool stopped; bool paused; };
+struct owe_mpv { bool muted; bool stopped; bool paused; int resumes; };
 struct owe_still { int result; };
-struct owe_feed { bool active; };
+struct owe_feed { bool active; bool has_clients; };
 static owe_app_t app;
 static int render_requests;
 static bool still_busy = true;
@@ -14,9 +14,14 @@ static bool cancelled;
 
 owe_app_t *owe_app_get(void) { return &app; }
 void owe_app_request_render(void) { render_requests++; }
+void owe_feed_start(struct owe_feed *feed) { feed->active = true; }
 void owe_feed_stop(struct owe_feed *feed) { feed->active = false; }
+bool owe_feed_has_clients(struct owe_feed *feed) { return feed && feed->has_clients; }
 void owe_mpv_set_muted(struct owe_mpv *mpv, bool muted) { mpv->muted = muted; }
-void owe_mpv_set_paused(struct owe_mpv *mpv, bool paused) { mpv->paused = paused; }
+void owe_mpv_set_paused(struct owe_mpv *mpv, bool paused) {
+    mpv->paused = paused;
+    if (!paused) mpv->resumes++;
+}
 void owe_mpv_stop(struct owe_mpv *mpv) { mpv->stopped = true; }
 void owe_still_unload(struct owe_still *still) { (void)still; }
 void owe_still_cancel(struct owe_still *still) { cancelled = true; still->result = 0; }
@@ -68,6 +73,23 @@ int main(void) {
     app.paused = true;
     stop_feed(&app);
     CHECK(mpv.paused);
+
+    /* Starting a feed with no clients and pausing or stopping an active feed
+     * must not spuriously resume mpv. */
+    mpv.paused = true;
+    mpv.resumes = 0;
+    feed.has_clients = false;
+    start_feed(&app);
+    CHECK(app.feeding && feed.active && mpv.paused && mpv.resumes == 0);
+    pause_playback(&app);
+    CHECK(!app.feeding && !feed.active && app.paused && mpv.paused && mpv.resumes == 0);
+    feed.has_clients = true;
+    start_feed(&app);
+    CHECK(app.feeding && !mpv.paused && mpv.resumes == 1);
+    mpv.paused = true;
+    stop_feed_only(&app);
+    CHECK(!app.feeding && !feed.active && mpv.resumes == 1);
+    app.paused = false;
 
     /* Expired asynchronous loads cannot replace the previous image. */
     still.result = 1;

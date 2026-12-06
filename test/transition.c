@@ -48,6 +48,7 @@ static __eglMustCastToProperFunctionPointerType test_get_proc_address(const char
 #include "render_ipc.h"
 #include "common_ipc.h"
 #include "owe_spawn.h"
+#include "yyjson.h"
 
 #include <poll.h>
 #include <sys/socket.h>

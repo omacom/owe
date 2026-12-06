@@ -456,6 +456,10 @@ bool owe_feed_running(struct owe_feed *f) {
     return f && f->active;
 }
 
+bool owe_feed_has_clients(struct owe_feed *f) {
+    return f && client_count(f) > 0;
+}
+
 void owe_feed_set_target_size(struct owe_feed *f, int width, int height) {
     if (!f) return;
     f->target_width = width;
