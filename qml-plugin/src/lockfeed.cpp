@@ -10,6 +10,7 @@
 
 #include <QSGSimpleTextureNode>
 #include <QSGTexture>
+#include <QQuickWindow>
 #include <QSocketNotifier>
 #include <QHash>
 
@@ -367,8 +368,10 @@ bool LockFeed::handleMessage(const QByteArray &message, const QVector<int> &fds)
         }
         if (!m_frameCache || msg.seq == 0) return false;
         if (m_frameCache->seq != msg.seq || m_frameCache->image.isNull()) {
+            /* Lock-feed video frames are opaque; RGBX8888 matches the RGBA8888
+             * byte layout without triggering alpha premultiplication or blending. */
             QImage image(static_cast<const uchar *>(m_slots[slot].map), m_width, m_height,
-                         m_stride, QImage::Format_RGBA8888);
+                         m_stride, QImage::Format_RGBX8888);
             QImage copy = image.copy();
             if (copy.isNull()) return false;
             m_frameCache->image = copy;
@@ -385,7 +388,11 @@ bool LockFeed::handleMessage(const QByteArray &message, const QVector<int> &fds)
 }
 
 QSGNode *LockFeed::updatePaintNode(QSGNode *node, UpdatePaintNodeData *) {
-    if (m_frame.isNull() || !window()) {
+    const QRectF bounds = boundingRect();
+    const qreal imageWidth = m_frame.width();
+    const qreal imageHeight = m_frame.height();
+    if (m_frame.isNull() || !window() || imageWidth <= 0 || imageHeight <= 0 ||
+        bounds.width() <= 0 || bounds.height() <= 0) {
         delete node;
         return nullptr;
     }
@@ -396,7 +403,8 @@ QSGNode *LockFeed::updatePaintNode(QSGNode *node, UpdatePaintNodeData *) {
         textureNode->setFiltering(QSGTexture::Linear);
     }
     if (textureNode->frameKey != m_frame.cacheKey()) {
-        QSGTexture *texture = window()->createTextureFromImage(m_frame);
+        QSGTexture *texture =
+            window()->createTextureFromImage(m_frame, QQuickWindow::TextureIsOpaque);
         if (!texture) {
             delete textureNode;
             return nullptr;
@@ -404,14 +412,6 @@ QSGNode *LockFeed::updatePaintNode(QSGNode *node, UpdatePaintNodeData *) {
         texture->setFiltering(QSGTexture::Linear);
         textureNode->setTexture(texture);
         textureNode->frameKey = m_frame.cacheKey();
-    }
-
-    const QRectF bounds = boundingRect();
-    const qreal imageWidth = m_frame.width();
-    const qreal imageHeight = m_frame.height();
-    if (imageWidth <= 0 || imageHeight <= 0) {
-        delete textureNode;
-        return nullptr;
     }
     if (m_fillMode == Stretch) {
         textureNode->setRect(bounds);
