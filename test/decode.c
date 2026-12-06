@@ -242,6 +242,21 @@ int main(void) {
         char path[1024];
         uint8_t *rgba = NULL;
         int w = 0, h = 0;
+        bool opaque = true;
+        char *alpha_png[] = {"ffmpeg", "-y", "-v", "error", "-nostdin", "-f", "lavfi", "-i",
+                             "color=c=red@0.5:size=64x48,format=rgba", "-frames:v", "1",
+                             "-threads", "1", path, NULL};
+        path_for(path, sizeof(path), "alpha.png");
+        CHECK(run(alpha_png) == 0);
+        CHECK(decode_first_frame(path, 0, 0, &rgba, &w, &h, &opaque, NULL) == 0);
+        CHECK(w == 64 && h == 48 && !opaque);
+        free(rgba);
+    }
+
+    {
+        char path[1024];
+        uint8_t *rgba = NULL;
+        int w = 0, h = 0;
         bool opaque = false;
         path_for(path, sizeof(path), "large.jpg");
         CHECK(decode_first_frame(path, 1000, 1000, &rgba, &w, &h, &opaque, NULL) == 0);

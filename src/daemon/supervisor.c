@@ -219,6 +219,7 @@ void owed_supervisor_reap(struct owed_supervisor *s) {
         OWE_WARN("owe-render pid=%d exited status=%d", (int)s->child, status);
         s->child = 0;
         s->late_until = 0;
+        s->prewarming = false;
     }
 }
 
@@ -226,6 +227,7 @@ void owed_supervisor_stop(struct owed_supervisor *s) {
     if (!s) return;
     s->next_restart = 0;
     s->late_until = 0;
+    s->prewarming = false;
     if (s->child <= 0) return;
     kill(s->child, SIGTERM);
     {
@@ -234,7 +236,7 @@ void owed_supervisor_stop(struct owed_supervisor *s) {
         while (!exited && monotonic_ms() < deadline) {
             pid_t w = waitpid(s->child, NULL, WNOHANG);
             exited = w == s->child || (w < 0 && errno == ECHILD);
-            if (!exited) usleep(50000);
+            if (!exited) usleep(5000);
         }
         if (!exited) {
             kill(s->child, SIGKILL);
@@ -253,8 +255,8 @@ int owed_supervisor_send(struct owed_supervisor *s, const char *line, char *repl
     if (reply && reply_len) reply[0] = '\0';
     /* Only the daemon's restart path may spawn: it also resets loaded-media
      * and playback state. A send must never silently create an empty renderer.
-     * A late renderer gets commands after the main loop has taken it. */
-    if (!owed_render_is_alive(s) || s->late_until) {
+     * A late or prewarming renderer gets commands after ensure_running takes it. */
+    if (!owed_render_is_alive(s) || s->late_until || s->prewarming) {
         return -1;
     }
     fd = owe_ipc_connect(s->socket_path);
