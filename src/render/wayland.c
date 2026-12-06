@@ -132,8 +132,10 @@ static const struct wp_fractional_scale_v1_listener fractional_listener = {
 static void output_name(void *data, struct wl_output *wl_output, const char *name) {
     owe_output_t *out = data;
     (void)wl_output;
-    if (name && *name) {
+    if (name && *name && strcmp(out->name, name) != 0) {
         snprintf(out->name, sizeof(out->name), "%s", name);
+        owe_drm_connector_close(&out->drm_conn);
+        out->drm_checked_ms = 0;
     }
 }
 
@@ -296,6 +298,7 @@ static void output_free(struct owe_wayland *wl, owe_output_t *out) {
     if (out->wl_output) {
         wl_output_destroy(out->wl_output);
     }
+    owe_drm_connector_close(&out->drm_conn);
     for (link = &wl->outputs; *link; link = &(*link)->next) {
         if (*link == out) {
             *link = out->next;
@@ -565,7 +568,8 @@ static int64_t now_ms(void) {
 static bool output_drm_off(owe_output_t *out) {
     int64_t now = now_ms();
     if (now - out->drm_checked_ms > 20) {
-        bool off = owe_drm_connector_state("/sys/class/drm", out->name) == 1;
+        bool off = owe_drm_connector_state_cached("/sys/class/drm", out->name, &out->drm_conn,
+                                                  now) == 1;
         if (off != (out->drm_off != 0)) {
             OWE_INFO("output %s dpms %s", out->name, off ? "off" : "on");
         }

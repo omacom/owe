@@ -1,20 +1,48 @@
 #include "display_state.h"
 #include "yyjson.h"
 #include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
+
+#define DRM_CACHE_REVALIDATE_MS 2000
+
+static int read_attr_fd(int fd, char *out, size_t size) {
+    ssize_t n;
+    if (fd < 0 || !out || size < 2) return -1;
+    do {
+        n = pread(fd, out, size - 1, 0);
+    } while (n < 0 && errno == EINTR);
+    if (n <= 0) return -1;
+    out[n] = '\0';
+    out[strcspn(out, "\r\n")] = '\0';
+    return 0;
+}
+
+static int open_attr(const char *root, const char *name, const char *key) {
+    char path[PATH_MAX];
+    if (snprintf(path, sizeof(path), "%s/%s/%s", root, name, key) >= (int)sizeof(path)) return -1;
+    return open(path, O_RDONLY | O_CLOEXEC);
+}
 
 static int attribute(const char *root, const char *name, const char *key, char *out, size_t size) {
-    char *path = NULL;
-    if (asprintf(&path, "%s/%s/%s", root, name, key) < 0) return -1;
-    FILE *f = fopen(path, "r");
-    free(path);
-    if (!f) return -1;
-    bool ok = fgets(out, (int)size, f) != NULL;
-    fclose(f);
-    out[strcspn(out, "\r\n")] = '\0';
-    return ok ? 0 : -1;
+    int fd = open_attr(root, name, key);
+    if (fd < 0) return -1;
+    int rc = read_attr_fd(fd, out, size);
+    close(fd);
+    return rc;
+}
+
+static int parse_dpms(const char *dpms) {
+    if (strcmp(dpms, "On") == 0) return 0;
+    if (strcmp(dpms, "Off") == 0 || strcmp(dpms, "Standby") == 0 || strcmp(dpms, "Suspend") == 0) {
+        return 1;
+    }
+    return -1;
 }
 
 bool owe_drm_dpms_enabled(void) {
@@ -39,11 +67,10 @@ int owe_drm_all_off(const char *root) {
             unknown = true;
             continue;
         }
-        if (strcmp(dpms, "On") == 0) { result = 0; goto done; }
-        if (strcmp(dpms, "Off") && strcmp(dpms, "Standby") && strcmp(dpms, "Suspend"))
-            unknown = true;
-        else
-            known = true;
+        int state = parse_dpms(dpms);
+        if (state == 0) { result = 0; goto done; }
+        if (state < 0) unknown = true;
+        else known = true;
     }
     if (known && !unknown) result = 1;
 done:
@@ -51,47 +78,113 @@ done:
     return result;
 }
 
-/* 1 when the named connector is off, 0 when it is on, -1 when unknown. */
-int owe_drm_connector_state(const char *root, const char *name) {
+/* Resolve the unique connected sysfs connector matching "-<name>" and read its
+ * DPMS state. When conn is non-NULL, keep the open fds for fast pread checks. */
+static int resolve_connector(const char *root, const char *name, owe_drm_connector_t *conn,
+                             int64_t now_ms) {
     DIR *dir;
     struct dirent *entry;
     char suffix[300];
+    size_t slen;
     int result = -1;
+    int matched_status_fd = -1;
+    int matched_dpms_fd = -1;
     bool matched = false;
+    if (conn) owe_drm_connector_close(conn);
     if (!owe_drm_dpms_enabled()) return -1;
     if (!root || !name || !*name) return -1;
-    snprintf(suffix, sizeof(suffix), "-%s", name);
+    if (snprintf(suffix, sizeof(suffix), "-%s", name) >= (int)sizeof(suffix)) return -1;
+    slen = strlen(suffix);
     dir = opendir(root);
     if (!dir) return -1;
     while ((entry = readdir(dir))) {
         char status[64] = "";
         char dpms[64] = "";
         size_t len = strlen(entry->d_name);
-        size_t slen = strlen(suffix);
+        int status_fd;
+        int dpms_fd;
         if (len < slen || strcmp(entry->d_name + len - slen, suffix) != 0) continue;
-        if (attribute(root, entry->d_name, "status", status, sizeof(status)) < 0) continue;
-        if (strcmp(status, "connected") != 0) continue;
+        status_fd = open_attr(root, entry->d_name, "status");
+        if (status_fd < 0) continue;
+        if (read_attr_fd(status_fd, status, sizeof(status)) < 0 ||
+            strcmp(status, "connected") != 0) {
+            close(status_fd);
+            continue;
+        }
         /* Connector names can repeat across GPUs. A name alone cannot select the GPU. */
         if (matched) {
+            close(status_fd);
+            if (matched_status_fd >= 0) close(matched_status_fd);
+            if (matched_dpms_fd >= 0) close(matched_dpms_fd);
+            matched_status_fd = -1;
+            matched_dpms_fd = -1;
             result = -1;
             break;
         }
         matched = true;
-        if (attribute(root, entry->d_name, "dpms", dpms, sizeof(dpms)) < 0) {
+        dpms_fd = open_attr(root, entry->d_name, "dpms");
+        if (dpms_fd < 0) {
+            close(status_fd);
             result = -1;
             continue;
         }
-        if (strcmp(dpms, "On") == 0) {
-            result = 0;
-        } else if (strcmp(dpms, "Off") == 0 || strcmp(dpms, "Standby") == 0 ||
-                   strcmp(dpms, "Suspend") == 0) {
-            result = 1;
-        } else {
+        if (read_attr_fd(dpms_fd, dpms, sizeof(dpms)) < 0) {
+            close(status_fd);
+            close(dpms_fd);
             result = -1;
+            continue;
+        }
+        result = parse_dpms(dpms);
+        if (conn) {
+            matched_status_fd = status_fd;
+            matched_dpms_fd = dpms_fd;
+        } else {
+            close(status_fd);
+            close(dpms_fd);
         }
     }
     closedir(dir);
+    if (conn) {
+        if (matched_status_fd >= 0 && matched_dpms_fd >= 0) {
+            conn->status_fd_plus1 = matched_status_fd + 1;
+            conn->dpms_fd_plus1 = matched_dpms_fd + 1;
+        } else {
+            if (matched_status_fd >= 0) close(matched_status_fd);
+            if (matched_dpms_fd >= 0) close(matched_dpms_fd);
+        }
+        conn->resolved_ms = now_ms ? now_ms : 1;
+    }
     return result;
+}
+
+/* 1 when the named connector is off, 0 when it is on, -1 when unknown. */
+int owe_drm_connector_state(const char *root, const char *name) {
+    return resolve_connector(root, name, NULL, 0);
+}
+
+int owe_drm_connector_state_cached(const char *root, const char *name,
+                                   owe_drm_connector_t *conn, int64_t now_ms) {
+    if (!conn) return resolve_connector(root, name, NULL, 0);
+    if (!owe_drm_dpms_enabled()) {
+        owe_drm_connector_close(conn);
+        return -1;
+    }
+    if (conn->resolved_ms && now_ms - conn->resolved_ms < DRM_CACHE_REVALIDATE_MS) {
+        if (conn->status_fd_plus1 > 0 && conn->dpms_fd_plus1 > 0) {
+            char status[64] = "";
+            char dpms[64] = "";
+            if (read_attr_fd(conn->status_fd_plus1 - 1, status, sizeof(status)) == 0 &&
+                strcmp(status, "connected") == 0 &&
+                read_attr_fd(conn->dpms_fd_plus1 - 1, dpms, sizeof(dpms)) == 0) {
+                return parse_dpms(dpms);
+            }
+            /* Connector changed or vanished; re-scan immediately. */
+            return resolve_connector(root, name, conn, now_ms);
+        }
+        /* No unique connector existed on the last scan; wait until revalidate. */
+        return -1;
+    }
+    return resolve_connector(root, name, conn, now_ms);
 }
 
 static bool flag(yyjson_val *value) {
