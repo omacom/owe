@@ -13,6 +13,7 @@
 #include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
 #include <libavutil/imgutils.h>
+#include <libavutil/opt.h>
 #include <libavutil/pixdesc.h>
 #include <libswscale/swscale.h>
 
@@ -123,8 +124,43 @@ static void set_colorspace(struct SwsContext *sws, const AVFrame *frame) {
     }
 }
 
+static enum AVPixelFormat normalize_yuvj(enum AVPixelFormat fmt, enum AVColorRange *range) {
+    switch (fmt) {
+    case AV_PIX_FMT_YUVJ420P:
+        *range = AVCOL_RANGE_JPEG;
+        return AV_PIX_FMT_YUV420P;
+    case AV_PIX_FMT_YUVJ422P:
+        *range = AVCOL_RANGE_JPEG;
+        return AV_PIX_FMT_YUV422P;
+    case AV_PIX_FMT_YUVJ444P:
+        *range = AVCOL_RANGE_JPEG;
+        return AV_PIX_FMT_YUV444P;
+    case AV_PIX_FMT_YUVJ440P:
+        *range = AVCOL_RANGE_JPEG;
+        return AV_PIX_FMT_YUV440P;
+    default:
+        return fmt;
+    }
+}
+
+static int worker_threads(void) {
+    long cores = sysconf(_SC_NPROCESSORS_ONLN);
+    return cores > 4 ? 4 : (int)(cores > 1 ? cores : 1);
+}
+
+/* Check every alpha byte once in the worker, so the renderer knows when a
+ * frame of this still lets the compositor skip what is below the surface. */
+static bool rgba_opaque(const uint8_t *rgba, int w, int h) {
+    size_t n = (size_t)w * (size_t)h;
+    for (size_t i = 0; i < n; i++) {
+        if (rgba[i * 4 + 3] != 255) return false;
+    }
+    return true;
+}
+
 static int decode_first_frame(const char *path, int max_w, int max_h, uint8_t **rgba_out,
-                              int *w_out, int *h_out, atomic_bool *cancelled) {
+                              int *w_out, int *h_out, bool *opaque_out,
+                              atomic_bool *cancelled) {
     AVFormatContext *fmt = NULL;
     AVCodecContext *dec = NULL;
     const AVCodec *codec = NULL;
@@ -134,6 +170,7 @@ static int decode_first_frame(const char *path, int max_w, int max_h, uint8_t **
     struct SwsContext *sws = NULL;
     int video_stream = -1;
     int rc = -1;
+    int threads = worker_threads();
     unsigned int i;
     fmt = avformat_alloc_context();
     if (!fmt) return -1;
@@ -176,7 +213,7 @@ static int decode_first_frame(const char *path, int max_w, int max_h, uint8_t **
         goto done;
     }
     dec->max_pixels = 64 * 1024 * 1024;
-    dec->thread_count = 2;
+    dec->thread_count = threads;
     if (avcodec_open2(dec, codec, NULL) < 0) {
         goto done;
     }
@@ -222,6 +259,11 @@ static int decode_first_frame(const char *path, int max_w, int max_h, uint8_t **
     {
         int tw = frame->width;
         int th = frame->height;
+        const AVPixFmtDescriptor *src_desc;
+        bool has_alpha;
+        frame->format = normalize_yuvj(frame->format, &frame->color_range);
+        src_desc = av_pix_fmt_desc_get(frame->format);
+        has_alpha = !src_desc || (src_desc->flags & (AV_PIX_FMT_FLAG_ALPHA | AV_PIX_FMT_FLAG_PAL));
         if (max_w > 0 && max_h > 0 && (tw > max_w || th > max_h)) {
             /* Decode for the cover crop, not for the output bounds. The shader
              * crops the center to cover, so the visible region needs output
@@ -242,40 +284,59 @@ static int decode_first_frame(const char *path, int max_w, int max_h, uint8_t **
                 th = 1;
             }
         }
-        sws = sws_getContext(frame->width, frame->height, frame->format, tw, th, AV_PIX_FMT_RGBA,
-                             SWS_BILINEAR | SWS_ACCURATE_RND | SWS_FULL_CHR_H_INT, NULL, NULL,
-                             NULL);
+        sws = sws_alloc_context();
         if (!sws) {
+            goto done;
+        }
+        av_opt_set_int(sws, "srcw", frame->width, 0);
+        av_opt_set_int(sws, "srch", frame->height, 0);
+        av_opt_set_int(sws, "src_format", frame->format, 0);
+        av_opt_set_int(sws, "dstw", tw, 0);
+        av_opt_set_int(sws, "dsth", th, 0);
+        av_opt_set_int(sws, "dst_format", AV_PIX_FMT_RGBA, 0);
+        av_opt_set_int(sws, "sws_flags",
+                       SWS_BILINEAR | SWS_ACCURATE_RND | SWS_FULL_CHR_H_INT, 0);
+        av_opt_set_int(sws, "threads",
+                       (int64_t)frame->width * frame->height >= 512 * 1024 ? threads : 1, 0);
+        if (sws_init_context(sws, NULL, NULL) < 0) {
             goto done;
         }
         set_colorspace(sws, frame);
         rgb->format = AV_PIX_FMT_RGBA;
         rgb->width = tw;
         rgb->height = th;
-    }
-    if (av_frame_get_buffer(rgb, 0) < 0) {
-        goto done;
-    }
-    if (decode_cancelled(cancelled)) goto done;
-    sws_scale(sws, (const uint8_t *const *)frame->data, frame->linesize, 0, frame->height,
-              rgb->data, rgb->linesize);
-    {
-        int row_bytes = rgb->width * 4;
-        uint8_t *buf = malloc((size_t)row_bytes * (size_t)rgb->height);
-        int y;
-        if (!buf) {
+        if (av_frame_get_buffer(rgb, 0) < 0) {
             goto done;
         }
-        /* FFmpeg pads each row to its own alignment. GL expects tightly packed
-         * rows, so copy row by row instead of one bulk memcpy. */
-        for (y = 0; y < rgb->height; y++) {
-            memcpy(buf + (size_t)y * row_bytes, rgb->data[0] + (size_t)y * rgb->linesize[0],
-                   (size_t)row_bytes);
+        if (decode_cancelled(cancelled)) goto done;
+        if (sws_scale_frame(sws, rgb, frame) < 0) {
+            goto done;
         }
-        *rgba_out = buf;
-        *w_out = rgb->width;
-        *h_out = rgb->height;
-        rc = 0;
+        {
+            size_t row_bytes = (size_t)rgb->width * 4;
+            size_t total_bytes = row_bytes * (size_t)rgb->height;
+            uint8_t *buf = malloc(total_bytes);
+            if (!buf) {
+                goto done;
+            }
+            if (rgb->linesize[0] == (int)row_bytes) {
+                memcpy(buf, rgb->data[0], total_bytes);
+            } else {
+                /* FFmpeg pads each row to its own alignment. GL expects tightly
+                 * packed rows, so copy row by row when padded. */
+                for (int y = 0; y < rgb->height; y++) {
+                    memcpy(buf + (size_t)y * row_bytes,
+                           rgb->data[0] + (size_t)y * rgb->linesize[0], row_bytes);
+                }
+            }
+            *rgba_out = buf;
+            *w_out = rgb->width;
+            *h_out = rgb->height;
+            if (opaque_out) {
+                *opaque_out = has_alpha ? rgba_opaque(buf, rgb->width, rgb->height) : true;
+            }
+            rc = 0;
+        }
     }
 done:
     if (sws) {
@@ -299,20 +360,10 @@ done:
     return rc;
 }
 
-/* Check every alpha byte once in the worker, so the renderer knows when a
- * frame of this still lets the compositor skip what is below the surface. */
-static bool rgba_opaque(const uint8_t *rgba, int w, int h) {
-    size_t n = (size_t)w * (size_t)h;
-    for (size_t i = 0; i < n; i++) {
-        if (rgba[i * 4 + 3] != 255) return false;
-    }
-    return true;
-}
-
 static void *still_job_main(void *arg) {
     struct still_job *job = arg;
-    job->rc = decode_first_frame(job->path, job->max_w, job->max_h, &job->rgba, &job->w, &job->h, &job->cancelled);
-    if (job->rc == 0 && job->rgba) job->opaque = rgba_opaque(job->rgba, job->w, job->h);
+    job->rc = decode_first_frame(job->path, job->max_w, job->max_h, &job->rgba, &job->w,
+                                 &job->h, &job->opaque, &job->cancelled);
     {
         char c = 'x';
         while (write(job->done_fd[1], &c, 1) < 0 && errno == EINTR) {}

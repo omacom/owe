@@ -106,7 +106,7 @@ static void check_colour(const char *name) {
     const uint8_t *px;
     int w = 0, h = 0;
     path_for(path, sizeof(path), name);
-    CHECK(decode_first_frame(path, 0, 0, &rgba, &w, &h, NULL) == 0);
+    CHECK(decode_first_frame(path, 0, 0, &rgba, &w, &h, NULL, NULL) == 0);
     px = rgba + ((size_t)(h / 2) * w + w / 2) * 4;
     printf("%s decoded %d,%d,%d\n", name, px[0], px[1], px[2]);
     /* Swscale defaults (BT.601, limited) put these 5 to 11 levels off. */
@@ -147,7 +147,7 @@ static void check_webp(const char *name, const char *ref) {
     CHECK(f && fread(expected, 1, sizeof(expected), f) == sizeof(expected));
     fclose(f);
     path_for(path, sizeof(path), name);
-    CHECK(decode_first_frame(path, 0, 0, &rgba, &w, &h, NULL) == 0);
+    CHECK(decode_first_frame(path, 0, 0, &rgba, &w, &h, NULL, NULL) == 0);
     CHECK(w == 64 && h == 48);
     for (i = 0; i < w * h * 4; i++) {
         if (i % 4 != 3) sum += abs(rgba[i] - expected[i]);
@@ -163,7 +163,7 @@ static void check_decode(const char *name, int *w, int *h) {
     uint8_t *rgba = NULL;
     int rc;
     path_for(path, sizeof(path), name);
-    rc = decode_first_frame(path, 0, 0, &rgba, w, h, NULL);
+    rc = decode_first_frame(path, 0, 0, &rgba, w, h, NULL, NULL);
     CHECK(rc == 0);
     CHECK(rgba != NULL);
     CHECK(*w > 0 && *h > 0);
@@ -242,14 +242,15 @@ int main(void) {
         char path[1024];
         uint8_t *rgba = NULL;
         int w = 0, h = 0;
+        bool opaque = false;
         path_for(path, sizeof(path), "large.jpg");
-        CHECK(decode_first_frame(path, 1000, 1000, &rgba, &w, &h, NULL) == 0);
-        CHECK(w == 1333 && h == 1000);
+        CHECK(decode_first_frame(path, 1000, 1000, &rgba, &w, &h, &opaque, NULL) == 0);
+        CHECK(w == 1333 && h == 1000 && opaque);
         printf("cover decode at %dx%d\n", w, h);
         free(rgba);
         path_for(path, sizeof(path), "portrait.jpg");
-        CHECK(decode_first_frame(path, 1920, 1080, &rgba, &w, &h, NULL) == 0);
-        CHECK(w == 1200 && h == 2400);
+        CHECK(decode_first_frame(path, 1920, 1080, &rgba, &w, &h, &opaque, NULL) == 0);
+        CHECK(w == 1200 && h == 2400 && opaque);
         free(rgba);
     }
 
