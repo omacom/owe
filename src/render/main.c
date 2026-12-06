@@ -197,7 +197,7 @@ int main(int argc, char **argv) {
             if (wlfd < 0) {
                 break;
             }
-            int prep = owe_wayland_prepare_read(g_app.wl, tries == 0, &wl_want_write);
+            int prep = owe_wayland_prepare_read(g_app.wl, &wl_want_write);
             if (prep < 0) {
                 OWE_ERROR("wayland prepare_read failed");
                 g_app.running = false;
@@ -232,7 +232,7 @@ int main(int argc, char **argv) {
         pfds[n].fd = g_sigpipe[0];
         pfds[n].events = POLLIN;
         n++;
-        if (wlfd >= 0) {
+        if (wl_prepared) {
             wl_pfd_idx = n;
             pfds[n].fd = wlfd;
             pfds[n].events = POLLIN | (wl_want_write ? POLLOUT : 0);
@@ -267,7 +267,10 @@ int main(int argc, char **argv) {
         n += n_ipc_clients;
         int n_feed_clients = owe_feed_pollfds(g_app.feed, &pfds[n]);
         n += n_feed_clients;
+        /* If prepare_read dispatched events on both retries, poll non-blocking
+         * so signals/IPC run and the next loop draws immediately without sleeping. */
         rc = poll(pfds, (nfds_t)n,
+                  (wlfd >= 0 && !wl_prepared) ? 0 :
                   (owe_still_busy(g_app.still) || owe_still_busy(g_app.transition)) ? 200 :
                   (n_ipc_clients > 0 || n_feed_clients > 0 ||
                    (!g_app.feeding && !g_app.preparing &&

@@ -542,7 +542,7 @@ int owe_wayland_dispatch_pending(struct owe_wayland *wl) {
 /* Arm libwayland's read queue before poll(). Returns 0 when ready to poll,
  * 1 when queued events were dispatched (caller should re-render before sleeping),
  * and -1 on display error. */
-int owe_wayland_prepare_read(struct owe_wayland *wl, bool allow_retry, bool *want_write) {
+int owe_wayland_prepare_read(struct owe_wayland *wl, bool *want_write) {
     bool dispatched = false;
     if (!wl || !wl->display) {
         return -1;
@@ -554,7 +554,7 @@ int owe_wayland_prepare_read(struct owe_wayland *wl, bool allow_retry, bool *wan
         }
         dispatched = true;
     }
-    if (dispatched && allow_retry) {
+    if (dispatched) {
         wl_display_cancel_read(wl->display);
         return 1;
     }
