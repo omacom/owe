@@ -274,11 +274,14 @@ int owed_hypr_poll(struct owed_hypr *h) {
         } else if (event_is(event, "fullscreen") || event_is(event, "openwindow") ||
                    event_is(event, "closewindow") || event_is(event, "movewindow") ||
                    event_is(event, "movewindowv2") || event_is(event, "changefloatingmode") ||
-                   event_is(event, "minimized") || event_is(event, "pin")) {
+                   event_is(event, "minimized") || event_is(event, "pin") ||
+                   event_is(event, "changegroupactive") || event_is(event, "togglegroup") ||
+                   event_is(event, "moveintogroup") || event_is(event, "moveoutofgroup")) {
             need_clients = true;
         } else if (event_is(event, "workspace") || event_is(event, "workspacev2") ||
                    event_is(event, "activespecial") || event_is(event, "activespecialv2") ||
                    event_is(event, "moveworkspace") || event_is(event, "moveworkspacev2") ||
+                   event_is(event, "destroyworkspace") || event_is(event, "destroyworkspacev2") ||
                    event_is(event, "monitoradded") || event_is(event, "monitoraddedv2") ||
                    event_is(event, "monitorremoved") || event_is(event, "monitorremovedv2")) {
             need_monitors = true;
