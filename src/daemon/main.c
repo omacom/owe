@@ -243,6 +243,12 @@ static int daemon_poll_timeout_ms(int64_t now, int64_t tick_ms, bool have_job,
                                 (!g_app.intro_shown && !g_app.intro_renderer_lost))) ||
         g_app.handoff_pending || g_app.transition_release_pending ||
         owed_supervisor_starting(g_app.supervisor)) {
+        if (g_app.intro_active && g_app.intro_handoff_retry_at_ms > now &&
+            !g_app.handoff_pending && !g_app.transition_release_pending &&
+            !owed_supervisor_starting(g_app.supervisor)) {
+            clamp_deadline(&timeout, now, g_app.intro_handoff_retry_at_ms);
+            return timeout;
+        }
         return 5;
     }
     if (have_job || g_app.media_pending || g_app.intro_active) {
@@ -502,10 +508,9 @@ static void poll_late_renderer(void) {
     }
 }
 
-static bool render_status_flags(const char *reply, bool *ready, bool *error, bool *eof,
-                                bool *has_transition, bool *transition_busy,
-                                bool *transition_done) {
-    yyjson_doc *doc = reply ? yyjson_read(reply, strlen(reply), 0) : NULL;
+static bool render_status_doc(yyjson_doc *doc, bool *ready, bool *error, bool *eof,
+                              bool *has_transition, bool *transition_busy,
+                              bool *transition_done) {
     bool ok = false;
     *ready = false;
     *error = false;
@@ -537,7 +542,6 @@ static bool render_status_flags(const char *reply, bool *ready, bool *error, boo
         if (transition_done) {
             *transition_done = yyjson_get_bool(yyjson_obj_get(root, "transition_done"));
         }
-        yyjson_doc_free(doc);
     }
     return ok;
 }
@@ -554,35 +558,22 @@ static void answer_intro_shown(bool shown) {
     }
 }
 
-/* Frames every output the renderer draws to has swapped since it was given
- * the intro, or -1 when the status has no count. */
-static double render_swaps(const char *reply) {
-    yyjson_doc *doc = reply ? yyjson_read(reply, strlen(reply), 0) : NULL;
-    yyjson_val *swaps = doc ? yyjson_obj_get(yyjson_doc_get_root(doc), "presented") : NULL;
-    double count = yyjson_is_num(swaps) ? yyjson_get_num(swaps) : -1;
-    yyjson_doc_free(doc);
-    return count;
-}
-
 /* A playing intro is on screen once every output has swapped a frame since
  * the renderer was given it: a prepared clip was decoded offscreen and reports ready
  * before it was ever shown. One that starts from the still is on screen once
  * that still has faded out over moving video. */
-static void check_intro_shown(const char *reply) {
+static void check_intro_shown(yyjson_doc *doc) {
     owed_app_t *app = &g_app;
-    yyjson_doc *doc;
-    yyjson_val *root;
-    double swaps = render_swaps(reply);
+    yyjson_val *root = doc ? yyjson_doc_get_root(doc) : NULL;
+    yyjson_val *swaps_val = root ? yyjson_obj_get(root, "presented") : NULL;
+    double swaps = yyjson_is_num(swaps_val) ? yyjson_get_num(swaps_val) : -1;
     bool shown;
     if (app->intro_shown || app->intro_renderer_lost || app->intro_phase != OWE_INTRO_PLAYING ||
         swaps <= 0) return;
-    doc = yyjson_read(reply, strlen(reply), 0);
-    root = doc ? yyjson_doc_get_root(doc) : NULL;
     shown = root && yyjson_get_bool(yyjson_obj_get(root, "ready")) &&
             (!app->intro_from_still ||
              (!yyjson_get_bool(yyjson_obj_get(root, "has_transition")) &&
               yyjson_get_num(yyjson_obj_get(root, "time_pos")) > 0));
-    yyjson_doc_free(doc);
     if (!shown) return;
     app->intro_shown = true;
     answer_intro_shown(true);
@@ -647,11 +638,25 @@ static bool renderer_on_screen(void) {
     return shown;
 }
 
+static ssize_t pread_full(int fd, char *buf, size_t len, off_t offset) {
+    size_t done = 0;
+    while (done < len) {
+        ssize_t n = pread(fd, buf + done, len - done, offset + (off_t)done);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (n == 0) break;
+        done += (size_t)n;
+    }
+    return (ssize_t)done;
+}
+
 /* Staging can rename or copy the selected file. Retain its descriptor and
  * compare bytes so only that decoded clip can be reused, even after a rename. */
 static bool prepared_intro_matches(const char *path) {
     struct stat saved, candidate;
-    char a[65536], b[65536];
+    char a[8192], b[8192];
     off_t offset = 0;
     int fd;
     bool matches = false;
@@ -666,9 +671,16 @@ static bool prepared_intro_matches(const char *path) {
     fd = open(path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return false;
     if (fstat(fd, &candidate) != 0 || candidate.st_size != saved.st_size) goto done;
+    if (candidate.st_dev == saved.st_dev && candidate.st_ino == saved.st_ino) {
+        matches = true;
+        goto done;
+    }
     while (offset < saved.st_size) {
-        ssize_t count = pread(g_app.intro_prepared_fd, a, sizeof(a), offset);
-        if (count <= 0 || pread(fd, b, (size_t)count, offset) != count || memcmp(a, b, (size_t)count)) goto done;
+        size_t chunk = (size_t)(saved.st_size - offset);
+        if (chunk > sizeof(a)) chunk = sizeof(a);
+        ssize_t count = pread_full(g_app.intro_prepared_fd, a, chunk, offset);
+        if (count != (ssize_t)chunk || pread_full(fd, b, chunk, offset) != count ||
+            memcmp(a, b, chunk)) goto done;
         offset += count;
     }
     matches = true;
@@ -997,11 +1009,14 @@ void owed_app_poll_intro(void) {
         intro_finish("renderer unreachable");
         return;
     }
-    if (!render_status_flags(reply, &ready, &error, &eof, &has_transition,
-                             &transition_busy, &transition_done)) {
+    yyjson_doc *status_doc = yyjson_read(reply, strlen(reply), 0);
+    if (!render_status_doc(status_doc, &ready, &error, &eof, &has_transition,
+                           &transition_busy, &transition_done)) {
+        yyjson_doc_free(status_doc);
         return;
     }
     if (error) {
+        yyjson_doc_free(status_doc);
         intro_finish("intro decode failed");
         return;
     }
@@ -1013,13 +1028,14 @@ void owed_app_poll_intro(void) {
             clear_prepared_intro();
             intro_handoff_hold();
             if (activate_renderer() != 0) {
+                yyjson_doc_free(status_doc);
                 intro_handoff_wait();
                 return;
             }
             intro_handoff_done();
             app->intro_phase = OWE_INTRO_PLAYING;
             app->intro_phase_deadline_ms = 0;
-            check_intro_shown(reply);
+            check_intro_shown(status_doc);
             if (app->intro_hold) {
                 app->intro_hold_until_ms = now + INTRO_HOLD_TIMEOUT_MS;
                 OWE_INFO("intro holding its first frame: %s", app->intro_path);
@@ -1029,14 +1045,17 @@ void owed_app_poll_intro(void) {
         } else if (now >= app->intro_phase_deadline_ms) {
             intro_finish("intro start timed out");
         }
+        yyjson_doc_free(status_doc);
         return;
     }
     if (app->intro_hold && app->intro_hold_until_ms && now >= app->intro_hold_until_ms) {
+        yyjson_doc_free(status_doc);
         OWE_WARN("intro held too long, playing it");
         owed_app_play_intro();
         return;
     }
     if (app->intro_phase == OWE_INTRO_PREPARING) {
+        yyjson_doc_free(status_doc);
         if (has_transition) {
             intro_handoff_hold();
             if (activate_renderer() != 0) {
@@ -1058,7 +1077,8 @@ void owed_app_poll_intro(void) {
         }
         return;
     }
-    check_intro_shown(reply);
+    check_intro_shown(status_doc);
+    yyjson_doc_free(status_doc);
     if (app->intro_phase == OWE_INTRO_PLAYING && eof) {
         if (intro_begin_finish() != 0) {
             intro_finish("intro finish transition failed");
@@ -1165,16 +1185,18 @@ static void check_media_ready(void) {
     if (owed_supervisor_send(app->supervisor, "{\"cmd\":\"status\"}", reply, sizeof(reply)) != 0) {
         return;
     }
-    if (!render_status_flags(reply, &ready, &error, NULL, NULL, NULL, NULL)) {
+    yyjson_doc *doc = yyjson_read(reply, strlen(reply), 0);
+    if (!render_status_doc(doc, &ready, &error, NULL, NULL, NULL, NULL)) {
+        yyjson_doc_free(doc);
         return;
     }
     if (error) {
+        yyjson_doc_free(doc);
         media_failed();
         return;
     }
     if (ready) {
-        yyjson_doc *doc = yyjson_read(reply, strlen(reply), 0);
-        yyjson_val *root = doc ? yyjson_doc_get_root(doc) : NULL;
+        yyjson_val *root = yyjson_doc_get_root(doc);
         bool matches = yyjson_equals_str(yyjson_obj_get(root, "path"), app->loaded_path) &&
                        yyjson_equals_str(yyjson_obj_get(root, "kind"), app->loaded_kind);
         yyjson_doc_free(doc);
@@ -1198,6 +1220,8 @@ static void check_media_ready(void) {
         copy_path(app->last_good_path, sizeof(app->last_good_path), app->loaded_path);
         copy_path(app->last_good_kind, sizeof(app->last_good_kind), app->loaded_kind);
         OWE_INFO("media ready: %s", app->loaded_path);
+    } else {
+        yyjson_doc_free(doc);
     }
 }
 
@@ -1603,25 +1627,32 @@ static bool blocklist_active(void) {
     if (!dir) {
         return false;
     }
+    int proc_fd = dirfd(dir);
     while (!found && (ent = readdir(dir)) != NULL) {
         char path[320];
         char comm[128];
-        FILE *f;
+        int fd;
+        ssize_t n;
         int i;
 
         if (ent->d_name[0] < '0' || ent->d_name[0] > '9') {
             continue;
         }
-        snprintf(path, sizeof(path), "/proc/%s/comm", ent->d_name);
-        f = fopen(path, "r");
-        if (!f) {
+        if (snprintf(path, sizeof(path), "%s/comm", ent->d_name) >= (int)sizeof(path)) {
             continue;
         }
-        if (!fgets(comm, sizeof(comm), f)) {
-            fclose(f);
+        fd = openat(proc_fd, path, O_RDONLY | O_CLOEXEC);
+        if (fd < 0) {
             continue;
         }
-        fclose(f);
+        do {
+            n = read(fd, comm, sizeof(comm) - 1);
+        } while (n < 0 && errno == EINTR);
+        close(fd);
+        if (n <= 0) {
+            continue;
+        }
+        comm[n] = '\0';
         comm[strcspn(comm, "\n")] = '\0';
         for (i = 0; i < app->config.blocklist_count; i++) {
             if (strcmp(comm, app->config.blocklist[i]) == 0) {
@@ -1838,7 +1869,7 @@ int main(int argc, char **argv) {
             break;
         }
         for (i = 0; i < n; i++) {
-            if (!(pfds[i].revents & (POLLIN | POLLHUP))) {
+            if (!(pfds[i].revents & (POLLIN | POLLHUP | POLLERR))) {
                 continue;
             }
             if (pfds[i].fd == g_sigpipe[0]) {
@@ -1921,6 +1952,7 @@ int main(int argc, char **argv) {
         owed_async_job_free(g_app.job);
         g_app.job = NULL;
     }
+    clear_prepared_intro();
     owed_ipc_free(g_app.ipc);
     owed_supervisor_free(g_app.supervisor);
     owed_power_free(g_app.power);

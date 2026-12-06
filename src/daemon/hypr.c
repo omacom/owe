@@ -20,8 +20,9 @@ struct owed_hypr {
     int event_fd;
     char event_buf[65536];
     size_t event_len;
-    char *clients;
-    char *monitors;
+    yyjson_doc *clients_doc;
+    yyjson_doc *monitors_doc;
+    int drm_off;
     bool any_fullscreen;
     bool any_window_visible;
     bool all_monitors_off;
@@ -112,7 +113,7 @@ static void reconnect(struct owed_hypr *h) {
     }
 }
 
-static int request(struct owed_hypr *h, const char *cmd, char **out, bool object) {
+static int request_doc(struct owed_hypr *h, const char *cmd, yyjson_doc **out, bool object) {
     int fd = connect_socket(h, ".socket.sock");
     if (fd < 0) return -1;
     char req[64];
@@ -137,26 +138,24 @@ static int request(struct owed_hypr *h, const char *cmd, char **out, bool object
 done:
     close(fd);
     yyjson_doc *doc = eof && buf ? yyjson_read(buf, used, 0) : NULL;
+    free(buf);
     yyjson_val *root = doc ? yyjson_doc_get_root(doc) : NULL;
     bool valid = object ? yyjson_is_obj(root) : yyjson_is_arr(root);
-    yyjson_doc_free(doc);
-    if (!valid) { free(buf); return -1; }
-    free(*out);
-    *out = buf;
+    if (!valid) { yyjson_doc_free(doc); return -1; }
+    yyjson_doc_free(*out);
+    *out = doc;
     return 0;
 }
 
-static void recompute(struct owed_hypr *h) {
+static void recompute(struct owed_hypr *h, bool check_drm) {
     bool fs = h->any_fullscreen, vis = h->any_window_visible, off = h->all_monitors_off;
     bool locked = h->locked;
-    yyjson_doc *clients = h->clients ? yyjson_read(h->clients, strlen(h->clients), 0) : NULL;
-    yyjson_doc *monitors = h->monitors ? yyjson_read(h->monitors, strlen(h->monitors), 0) : NULL;
-    h->any_fullscreen = owe_outputs_covered_docs(clients, monitors, true);
-    h->any_window_visible = owe_outputs_covered_docs(clients, monitors, false);
-    owe_outputs_covered_list(clients, monitors, true, h->covered, sizeof(h->covered));
+    h->any_fullscreen = owe_outputs_covered_docs(h->clients_doc, h->monitors_doc, true);
+    h->any_window_visible = owe_outputs_covered_docs(h->clients_doc, h->monitors_doc, false);
+    owe_outputs_covered_list(h->clients_doc, h->monitors_doc, true, h->covered, sizeof(h->covered));
     h->locked = false;
-    if (monitors) {
-        yyjson_val *root = yyjson_doc_get_root(monitors), *m;
+    if (h->monitors_doc) {
+        yyjson_val *root = yyjson_doc_get_root(h->monitors_doc), *m;
         size_t i, n;
         int lit = 0;
         h->monitor_count = (int)yyjson_arr_size(root);
@@ -180,43 +179,39 @@ static void recompute(struct owed_hypr *h) {
         }
         h->all_monitors_off = h->monitor_count > 0 && lit == 0;
     }
-    yyjson_doc_free(clients);
-    yyjson_doc_free(monitors);
-    int drm = owe_drm_all_off("/sys/class/drm");
-    if (drm >= 0) h->all_monitors_off = drm != 0;
+    if (check_drm) h->drm_off = owe_drm_all_off("/sys/class/drm");
+    if (h->drm_off >= 0) h->all_monitors_off = h->drm_off != 0;
     if (fs != h->any_fullscreen || vis != h->any_window_visible || off != h->all_monitors_off ||
         locked != h->locked)
         owed_app_on_policy_changed();
 }
 
 void owed_hypr_refresh_clients(struct owed_hypr *h) {
-    if (h && request(h, "clients", &h->clients, false) == 0) recompute(h);
+    if (h && request_doc(h, "clients", &h->clients_doc, false) == 0) recompute(h, false);
 }
 
 void owed_hypr_refresh_monitors(struct owed_hypr *h) {
-    if (h && request(h, "monitors", &h->monitors, false) == 0) recompute(h);
+    if (h && request_doc(h, "monitors", &h->monitors_doc, false) == 0) recompute(h, true);
 }
 
 /* Omarchy turns animations off, by its toggle or on a session that renders
  * on the CPU, through Hyprland's own option. */
 static void refresh_animations(struct owed_hypr *h) {
-    char *json = NULL;
-    if (request(h, "getoption animations:enabled", &json, true) != 0) return;
-    yyjson_doc *doc = yyjson_read(json, strlen(json), 0);
+    yyjson_doc *doc = NULL;
+    if (request_doc(h, "getoption animations:enabled", &doc, true) != 0) return;
     yyjson_val *root = yyjson_doc_get_root(doc);
     yyjson_val *b = yyjson_obj_get(root, "bool"), *i = yyjson_obj_get(root, "int");
     bool off = yyjson_is_bool(b) ? !yyjson_get_bool(b) : yyjson_is_int(i) && yyjson_get_int(i) == 0;
     yyjson_doc_free(doc);
-    free(json);
     h->animations_off = off;
 }
 
 void owed_hypr_refresh(struct owed_hypr *h) {
     if (!h) return;
-    request(h, "clients", &h->clients, false);
-    request(h, "monitors", &h->monitors, false);
+    request_doc(h, "clients", &h->clients_doc, false);
+    request_doc(h, "monitors", &h->monitors_doc, false);
     refresh_animations(h);
-    recompute(h);
+    recompute(h, true);
 }
 
 void owed_hypr_tick(struct owed_hypr *h) {
@@ -231,6 +226,7 @@ struct owed_hypr *owed_hypr_new(void) {
     struct owed_hypr *h = calloc(1, sizeof(*h));
     if (!h) return NULL;
     h->event_fd = -1;
+    h->drm_off = -1;
     reconnect(h);
     if (h->event_fd >= 0) {
         owed_hypr_refresh(h);
@@ -241,12 +237,17 @@ struct owed_hypr *owed_hypr_new(void) {
 void owed_hypr_free(struct owed_hypr *h) {
     if (!h) return;
     if (h->event_fd >= 0) close(h->event_fd);
-    free(h->clients);
-    free(h->monitors);
+    yyjson_doc_free(h->clients_doc);
+    yyjson_doc_free(h->monitors_doc);
     free(h);
 }
 
 int owed_hypr_event_fd(struct owed_hypr *h) { return h ? h->event_fd : -1; }
+
+static bool event_is(const char *event, const char *name) {
+    size_t len = strlen(name);
+    return strncmp(event, name, len) == 0 && event[len] == '>' && event[len + 1] == '>';
+}
 
 int owed_hypr_poll(struct owed_hypr *h) {
     if (!h || h->event_fd < 0) return 0;
@@ -261,21 +262,40 @@ int owed_hypr_poll(struct owed_hypr *h) {
     h->event_len += (size_t)n;
     h->event_buf[h->event_len] = '\0';
     size_t consumed = 0;
-    bool refresh = false;
+    bool need_clients = false;
+    bool need_monitors = false;
+    bool need_animations = false;
     char *nl;
     while ((nl = memchr(h->event_buf + consumed, '\n', h->event_len - consumed))) {
         *nl = '\0';
         char *event = h->event_buf + consumed;
-        if (strncmp(event, "configreloaded>>", 16) == 0) refresh_animations(h);
-        /* Focus and title events do not change wallpaper visibility. */
-        else if (strncmp(event, "activewindow", 12) && strncmp(event, "windowtitle", 11)) refresh = true;
+        if (event_is(event, "configreloaded")) {
+            need_animations = true;
+        } else if (event_is(event, "fullscreen") || event_is(event, "openwindow") ||
+                   event_is(event, "closewindow") || event_is(event, "movewindow") ||
+                   event_is(event, "movewindowv2") || event_is(event, "changefloatingmode") ||
+                   event_is(event, "minimized") || event_is(event, "pin") ||
+                   event_is(event, "changegroupactive") || event_is(event, "togglegroup") ||
+                   event_is(event, "moveintogroup") || event_is(event, "moveoutofgroup")) {
+            need_clients = true;
+        } else if (event_is(event, "workspace") || event_is(event, "workspacev2") ||
+                   event_is(event, "activespecial") || event_is(event, "activespecialv2") ||
+                   event_is(event, "moveworkspace") || event_is(event, "moveworkspacev2") ||
+                   event_is(event, "destroyworkspace") || event_is(event, "destroyworkspacev2") ||
+                   event_is(event, "monitoradded") || event_is(event, "monitoraddedv2") ||
+                   event_is(event, "monitorremoved") || event_is(event, "monitorremovedv2")) {
+            need_monitors = true;
+        }
         consumed = (size_t)(nl - h->event_buf) + 1;
     }
     memmove(h->event_buf, h->event_buf + consumed, h->event_len - consumed);
     h->event_len -= consumed;
     if (h->event_len == sizeof(h->event_buf) - 1) h->event_len = 0;
-    if (refresh) owed_hypr_refresh(h);
-    return refresh ? 1 : 0;
+    if (need_animations) refresh_animations(h);
+    if (need_clients) request_doc(h, "clients", &h->clients_doc, false);
+    if (need_monitors) request_doc(h, "monitors", &h->monitors_doc, false);
+    if (need_clients || need_monitors) recompute(h, need_monitors);
+    return (need_clients || need_monitors) ? 1 : 0;
 }
 
 bool owed_hypr_any_fullscreen(struct owed_hypr *h) { return h && h->any_fullscreen; }

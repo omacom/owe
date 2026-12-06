@@ -185,14 +185,31 @@ int owe_ipc_set_timeout(int fd, int ms) {
 }
 
 int owe_ipc_send_line(int fd, const char *line) {
+    char nl = '\n';
     size_t len;
+    size_t total;
     size_t off = 0;
     if (!line) {
         return -1;
     }
     len = strlen(line);
-    while (off < len) {
-        ssize_t n = send(fd, line + off, len - off, MSG_NOSIGNAL);
+    total = len + 1;
+    while (off < total) {
+        struct iovec iov[2];
+        struct msghdr hdr = {0};
+        int niov = 0;
+        ssize_t n;
+        if (off < len) {
+            iov[niov].iov_base = (void *)(line + off);
+            iov[niov].iov_len = len - off;
+            niov++;
+        }
+        iov[niov].iov_base = &nl;
+        iov[niov].iov_len = 1;
+        niov++;
+        hdr.msg_iov = iov;
+        hdr.msg_iovlen = (size_t)niov;
+        n = sendmsg(fd, &hdr, MSG_NOSIGNAL);
         if (n < 0) {
             if (errno == EINTR) {
                 continue;
@@ -202,9 +219,6 @@ int owe_ipc_send_line(int fd, const char *line) {
         if (n == 0) return -1;
         off += (size_t)n;
     }
-    ssize_t n;
-    do { n = send(fd, "\n", 1, MSG_NOSIGNAL); } while (n < 0 && errno == EINTR);
-    if (n != 1) return -1;
     return 0;
 }
 

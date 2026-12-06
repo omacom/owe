@@ -660,7 +660,7 @@ int main(void) {
      * expired context, locked session or exposed renderer cannot reuse it. */
     {
         char staged[] = "/tmp/owe-prepared-stage-XXXXXX";
-        char prepared[sizeof(staged) + 16], published[sizeof(staged) + 8];
+        char published[sizeof(staged) + 8], prepared[sizeof(published) + 16];
         char copy[] = "/tmp/owe-prepared-copy-XXXXXX";
         CHECK(mkdtemp(staged));
         snprintf(prepared, sizeof(prepared), "%s/intro.mp4", staged);
@@ -1073,6 +1073,17 @@ int main(void) {
         renderer.down = true;
         owed_app_refresh_monitors_if_idle();
         CHECK(hypr.monitor_refreshes == 1);
+
+        /* Waiting to retry a busy shell during intro handoff sleeps until the
+         * retry deadline instead of spinning at 5 ms. */
+        g_app.intro_active = 1;
+        g_app.intro_phase = OWE_INTRO_PREPARING;
+        g_app.intro_handoff_retry_at_ms = now + 800;
+        CHECK(daemon_poll_timeout_ms(now, 0, false, false) == 800);
+        g_app.intro_handoff_retry_at_ms = 0;
+        CHECK(daemon_poll_timeout_ms(now, 0, false, false) == 5);
+        g_app.intro_active = 0;
+        g_app.intro_phase = OWE_INTRO_IDLE;
     }
 
     owed_policy_free(g_app.policy);
