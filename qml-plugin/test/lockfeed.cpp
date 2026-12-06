@@ -1,6 +1,7 @@
 #include "lockfeed.h"
 
 #include <QDir>
+#include <QQuickWindow>
 #include <QTemporaryDir>
 #include <QTemporaryFile>
 #include <QtTest>
@@ -145,6 +146,24 @@ private slots:
         QVERIFY(destroyed);
         QCOMPARE(item.updatePaintNode(nullptr, nullptr), nullptr);
     }
+
+    void emptyBoundsDeletesNodeWithoutDivideByZero() {
+        bool destroyed = false;
+        struct TrackedNode : QSGSimpleTextureNode {
+            bool &destroyed;
+            explicit TrackedNode(bool &flag) : destroyed(flag) {}
+            ~TrackedNode() override { destroyed = true; }
+        };
+        QQuickWindow window;
+        LockFeed item;
+        item.setActive(false);
+        item.setParentItem(window.contentItem());
+        QVERIFY(item.window() != nullptr);
+        item.m_frame = QImage(4, 4, QImage::Format_RGBX8888);
+        item.setSize(QSizeF(0, 0));
+        QCOMPARE(item.updatePaintNode(new TrackedNode(destroyed), nullptr), nullptr);
+        QVERIFY(destroyed);
+    }
     void init() {
         QVERIFY(m_directory.isValid());
         startServer();
@@ -213,6 +232,7 @@ private slots:
         QVERIFY(sendFrame(m_peer, 1));
         verifyAck(1);
         QCOMPARE(first.m_frame.cacheKey(), second.m_frame.cacheKey());
+        QCOMPARE(first.m_frame.format(), QImage::Format_RGBX8888);
         first.setActive(false);
         QVERIFY(!second.m_frame.isNull());
         close(firstPeer);
