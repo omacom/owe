@@ -4,6 +4,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "display_state.h"
+
 struct owe_wayland;
 struct owe_egl;
 struct owe_output;
@@ -33,6 +35,7 @@ typedef struct owe_output {
     int32_t opaque_w;
     int32_t opaque_h;
     int64_t drm_checked_ms;
+    owe_drm_connector_t drm_conn;
     uint64_t swaps;
     uint64_t intro_swaps; /* since the renderer was last given an intro */
     uint64_t swap_failures;

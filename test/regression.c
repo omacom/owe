@@ -177,6 +177,34 @@ static void test_display_state(void) {
     CHECK(owe_drm_connector_state(drm, "eDP-1") == -1);
     put("drm/card1-eDP-1/status", "disconnected\n");
     CHECK(owe_drm_connector_state(drm, "eDP-1") == 1);
+    {
+        /* Cached connector fds track DPMS changes via pread, re-scan on
+         * disconnect or revalidation, and release cleanly on disable. */
+        owe_drm_connector_t conn = {0};
+        CHECK(owe_drm_connector_state_cached(drm, "eDP-1", &conn, 1000) == 1);
+        CHECK(conn.status_fd_plus1 > 0 && conn.dpms_fd_plus1 > 0);
+        put("drm/card0-eDP-1/dpms", "On\n");
+        CHECK(owe_drm_connector_state_cached(drm, "eDP-1", &conn, 1050) == 0);
+        put("drm/card0-eDP-1/dpms", "Off\n");
+        CHECK(owe_drm_connector_state_cached(drm, "eDP-1", &conn, 1100) == 1);
+        /* A second GPU connecting the same name is detected on revalidation. */
+        put("drm/card1-eDP-1/status", "connected\n");
+        CHECK(owe_drm_connector_state_cached(drm, "eDP-1", &conn, 3500) == -1);
+        CHECK(conn.status_fd_plus1 == 0 && conn.dpms_fd_plus1 == 0);
+        put("drm/card1-eDP-1/status", "disconnected\n");
+        CHECK(owe_drm_connector_state_cached(drm, "eDP-1", &conn, 6000) == 1);
+        CHECK(conn.status_fd_plus1 > 0 && conn.dpms_fd_plus1 > 0);
+        /* Disconnecting the cached connector re-scans immediately. */
+        put("drm/card0-eDP-1/status", "disconnected\n");
+        CHECK(owe_drm_connector_state_cached(drm, "eDP-1", &conn, 6050) == -1);
+        CHECK(conn.status_fd_plus1 == 0 && conn.dpms_fd_plus1 == 0);
+        put("drm/card0-eDP-1/status", "connected\n");
+        CHECK(owe_drm_connector_state_cached(drm, "eDP-1", &conn, 9000) == 1);
+        CHECK(setenv("OWE_DRM_DPMS", "0", 1) == 0);
+        CHECK(owe_drm_connector_state_cached(drm, "eDP-1", &conn, 9050) == -1);
+        CHECK(conn.status_fd_plus1 == 0 && conn.dpms_fd_plus1 == 0);
+        owe_drm_connector_close(&conn);
+    }
     if (saved) CHECK(setenv("OWE_DRM_DPMS", saved, 1) == 0);
     else CHECK(unsetenv("OWE_DRM_DPMS") == 0);
     free(saved);
