@@ -80,4 +80,5 @@ private:
 
     QImage m_frame;
     QSharedPointer<LockFeedFrameCache> m_frameCache;
+    QMetaObject::Connection m_windowChanged;
 };

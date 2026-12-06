@@ -3,6 +3,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <inttypes.h>
 #include <limits.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -33,11 +34,11 @@ struct owed_async_job {
     int max_h;
 };
 
-static unsigned long fnv1a(const char *s) {
-    unsigned long h = 1469598103934665603UL;
+static uint64_t fnv1a(const char *s) {
+    uint64_t h = UINT64_C(1469598103934665603);
     while (*s) {
-        h ^= (unsigned long)(unsigned char)*s++;
-        h *= 1099511628211UL;
+        h ^= (uint64_t)(unsigned char)*s++;
+        h *= UINT64_C(1099511628211);
     }
     return h;
 }
@@ -174,10 +175,10 @@ static int gif_cache_path(const char *gif_path, int fps, int crf, int max_w, int
     if (stat(gif_path, &st) != 0) {
         return -1;
     }
-    snprintf(key, sizeof(key), "gif-v2|%s|%lld|%lld|%ld|%lld|%ld|%d|%d|%d|%d", gif_path,
-             (long long)st.st_size, (long long)st.st_mtim.tv_sec, st.st_mtim.tv_nsec,
-             (long long)st.st_ctim.tv_sec, st.st_ctim.tv_nsec, fps, crf, max_w, max_h);
-    return snprintf(out, out_len, "%s/%016lx.mp4", dir, fnv1a(key)) < (int)out_len ? 0 : -1;
+    snprintf(key, sizeof(key), "gif-v2|%s|%lld|%lld|%lld|%lld|%lld|%d|%d|%d|%d", gif_path,
+             (long long)st.st_size, (long long)st.st_mtim.tv_sec, (long long)st.st_mtim.tv_nsec,
+             (long long)st.st_ctim.tv_sec, (long long)st.st_ctim.tv_nsec, fps, crf, max_w, max_h);
+    return snprintf(out, out_len, "%s/%016" PRIx64 ".mp4", dir, fnv1a(key)) < (int)out_len ? 0 : -1;
 }
 
 static int poster_cache_path(const char *video_path, char *out, unsigned long out_len) {
@@ -193,10 +194,10 @@ static int poster_cache_path(const char *video_path, char *out, unsigned long ou
     if (stat(video_path, &st) != 0) {
         return -1;
     }
-    snprintf(key, sizeof(key), "poster-v2|%s|%lld|%lld|%ld|%lld|%ld", video_path,
-             (long long)st.st_size, (long long)st.st_mtim.tv_sec, st.st_mtim.tv_nsec,
-             (long long)st.st_ctim.tv_sec, st.st_ctim.tv_nsec);
-    return snprintf(out, out_len, "%s/poster-%016lx.png", dir, fnv1a(key)) < (int)out_len ? 0 : -1;
+    snprintf(key, sizeof(key), "poster-v2|%s|%lld|%lld|%lld|%lld|%lld", video_path,
+             (long long)st.st_size, (long long)st.st_mtim.tv_sec, (long long)st.st_mtim.tv_nsec,
+             (long long)st.st_ctim.tv_sec, (long long)st.st_ctim.tv_nsec);
+    return snprintf(out, out_len, "%s/poster-%016" PRIx64 ".png", dir, fnv1a(key)) < (int)out_len ? 0 : -1;
 }
 
 static int temp_output(const char *target, const char *suffix, char *tmp, size_t len) {

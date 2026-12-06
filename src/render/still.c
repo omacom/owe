@@ -60,8 +60,8 @@ struct owe_still {
     struct still_job *queued;
 };
 
-static long elapsed_ms(const struct timespec *a, const struct timespec *b) {
-    return (b->tv_sec - a->tv_sec) * 1000L + (b->tv_nsec - a->tv_nsec) / 1000000L;
+static int64_t elapsed_ms(const struct timespec *a, const struct timespec *b) {
+    return (int64_t)(b->tv_sec - a->tv_sec) * 1000 + (int64_t)(b->tv_nsec - a->tv_nsec) / 1000000;
 }
 
 struct owe_still *owe_still_new(struct owe_wayland *wl, struct owe_egl *egl) {
@@ -569,7 +569,7 @@ bool owe_still_render_output(struct owe_still *s, struct owe_output *out) {
         return true;
     }
     if (s->fade_ms > 0) {
-        long ms;
+        int64_t ms;
         clock_gettime(CLOCK_MONOTONIC, &now);
         ms = elapsed_ms(&s->loaded_at, &now);
         last = ms >= s->fade_ms;
@@ -611,7 +611,7 @@ bool owe_still_render_overlay(struct owe_still *s, struct owe_output *out) {
         s->fade_started = true;
     }
     if (s->fade_ms > 0) {
-        long ms;
+        int64_t ms;
         clock_gettime(CLOCK_MONOTONIC, &now);
         ms = elapsed_ms(&s->loaded_at, &now);
         last = ms >= s->fade_ms;

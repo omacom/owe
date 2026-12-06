@@ -127,6 +127,7 @@ static int slot_alloc(struct feed_slot *s, int w, int h) {
         slot_reset(s);
         return -1;
     }
+    glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
     glGenTextures(1, &s->tex);
     glBindTexture(GL_TEXTURE_2D, s->tex);
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
@@ -524,7 +525,11 @@ int owe_feed_publish(struct owe_feed *f, struct owe_mpv *m) {
         return -1;
     }
     glBindFramebuffer(GL_FRAMEBUFFER, s->fbo);
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
     glPixelStorei(GL_PACK_ALIGNMENT, 4);
+    glPixelStorei(GL_PACK_ROW_LENGTH, 0);
+    glPixelStorei(GL_PACK_SKIP_PIXELS, 0);
+    glPixelStorei(GL_PACK_SKIP_ROWS, 0);
     glReadPixels(0, 0, s->w, s->h, GL_RGBA, GL_UNSIGNED_BYTE, s->map);
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
     s->seq = ++f->seq;

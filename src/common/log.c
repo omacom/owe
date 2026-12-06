@@ -34,7 +34,7 @@ void owe_log(owe_log_level_t level, const char *file, int line, const char *fmt,
     clock_gettime(CLOCK_REALTIME, &ts);
     localtime_r(&ts.tv_sec, &tm);
     strftime(tbuf, sizeof(tbuf), "%H:%M:%S", &tm);
-    fprintf(out, "%s.%03ld %s[%d] %s %s:%d: ", tbuf, ts.tv_nsec / 1000000L, g_tag,
+    fprintf(out, "%s.%03ld %s[%d] %s %s:%d: ", tbuf, (long)(ts.tv_nsec / 1000000), g_tag,
             (int)getpid(), names[level], file, line);
     va_start(ap, fmt);
     vfprintf(out, fmt, ap);

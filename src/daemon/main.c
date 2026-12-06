@@ -676,8 +676,8 @@ static bool prepared_intro_matches(const char *path) {
         goto done;
     }
     while (offset < saved.st_size) {
-        size_t chunk = (size_t)(saved.st_size - offset);
-        if (chunk > sizeof(a)) chunk = sizeof(a);
+        off_t remain = saved.st_size - offset;
+        size_t chunk = remain > (off_t)sizeof(a) ? sizeof(a) : (size_t)remain;
         ssize_t count = pread_full(g_app.intro_prepared_fd, a, chunk, offset);
         if (count != (ssize_t)chunk || pread_full(fd, b, chunk, offset) != count ||
             memcmp(a, b, chunk)) goto done;
@@ -1667,10 +1667,7 @@ static bool blocklist_active(void) {
 }
 
 static bool every_ms(int64_t *last_ms, int interval_ms) {
-    struct timespec now;
-    int64_t now_ms;
-    clock_gettime(CLOCK_MONOTONIC, &now);
-    now_ms = now.tv_sec * 1000L + now.tv_nsec / 1000000L;
+    int64_t now_ms = monotonic_ms();
     if (*last_ms == 0 || now_ms - *last_ms >= interval_ms) {
         *last_ms = now_ms;
         return true;

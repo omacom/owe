@@ -99,14 +99,15 @@ LockFeed::LockFeed(QQuickItem *parent)
     m_retry.setSingleShot(true);
     m_retry.setInterval(500);
     connect(&m_retry, &QTimer::timeout, this, &LockFeed::connectSocket);
-    connect(this, &QQuickItem::windowChanged, this, [this]() {
-        if (isComponentComplete() && m_active) {
+    m_windowChanged = connect(this, &QQuickItem::windowChanged, this, [this](QQuickWindow *window) {
+        if (window && isComponentComplete() && m_active) {
             connectSocket();
         }
     });
 }
 
 LockFeed::~LockFeed() {
+    disconnect(m_windowChanged);
     disconnectSocket();
 }
 

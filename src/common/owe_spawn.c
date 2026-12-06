@@ -5,6 +5,7 @@
 #include <poll.h>
 #include <signal.h>
 #include <spawn.h> /* system spawn.h, not this module's header */
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/wait.h>
@@ -25,10 +26,11 @@ int owe_spawn(const char *file, char *const argv[], pid_t *pid_out) {
     return 0;
 }
 
-static long ms_since(const struct timespec *start) {
+static int64_t ms_since(const struct timespec *start) {
     struct timespec now;
     clock_gettime(CLOCK_MONOTONIC, &now);
-    return (now.tv_sec - start->tv_sec) * 1000L + (now.tv_nsec - start->tv_nsec) / 1000000L;
+    return (int64_t)(now.tv_sec - start->tv_sec) * 1000 +
+           (int64_t)(now.tv_nsec - start->tv_nsec) / 1000000;
 }
 
 int owe_spawn_capture(const char *file, char *const argv[], char *out, unsigned long out_len,

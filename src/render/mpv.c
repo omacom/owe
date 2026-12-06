@@ -765,6 +765,7 @@ static int render_frame(struct owe_mpv *m, int w, int h, FILE *snapshot) {
     int rc = -1;
     owe_app_t *app = owe_app_get();
     if (!app || !m || !m->file_loaded || w <= 0 || h <= 0 || owe_egl_make_current(app->egl) != 0) return -1;
+    glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
     glGenTextures(1, &texture);
     glBindTexture(GL_TEXTURE_2D, texture);
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);

@@ -20,6 +20,7 @@ int owe_egl_make_current(struct owe_egl *egl) { (void)egl; return 0; }
 
 /* Replace only GPU calls. The tests use real sockets, memfds, and protocol messages. */
 static void bind_framebuffer(GLenum target, GLuint fbo) { (void)target; (void)fbo; }
+static void bind_buffer(GLenum target, GLuint buffer) { (void)target; (void)buffer; }
 static void pixel_store(GLenum name, GLint value) { (void)name; (void)value; }
 static void read_pixels(GLint x, GLint y, GLsizei w, GLsizei h, GLenum format,
                         GLenum type, void *data) {
@@ -249,6 +250,7 @@ int main(void) {
     CHECK(mkdtemp(root));
     CHECK(snprintf(socket_path, sizeof(socket_path), "%s/feed.sock", root) < (int)sizeof(socket_path));
     epoxy_glBindFramebuffer = bind_framebuffer;
+    epoxy_glBindBuffer = bind_buffer;
     epoxy_glPixelStorei = pixel_store;
     epoxy_glReadPixels = read_pixels;
     struct owe_feed dimensions = {.target_width = 1920, .target_height = 1080};

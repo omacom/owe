@@ -164,6 +164,20 @@ private slots:
         QCOMPARE(item.updatePaintNode(new TrackedNode(destroyed), nullptr), nullptr);
         QVERIFY(destroyed);
     }
+
+    void destroyActiveParentedItem() {
+        QQuickWindow window;
+        {
+            LockFeed item;
+            item.setSocketPath(socketPath());
+            item.setParentItem(window.contentItem());
+            QVERIFY(item.window() != nullptr);
+            acceptClient();
+        }
+        QTest::qWait(50);
+        const int extra = accept4(m_server, nullptr, nullptr, SOCK_NONBLOCK | SOCK_CLOEXEC);
+        QVERIFY(extra < 0 && errno == EAGAIN);
+    }
     void init() {
         QVERIFY(m_directory.isValid());
         startServer();
