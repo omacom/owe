@@ -48,6 +48,7 @@ static __eglMustCastToProperFunctionPointerType test_get_proc_address(const char
 #include "render_ipc.h"
 #include "common_ipc.h"
 #include "owe_spawn.h"
+#include "yyjson.h"
 
 #include <poll.h>
 #include <sys/socket.h>
@@ -636,6 +637,10 @@ int main(void) {
         unsigned char pixel[3];
         snprintf(snapshot, sizeof(snapshot), "%s/outgoing.ppm", root);
         snprintf(line, sizeof(line), "{\"cmd\":\"snapshot\",\"path\":\"%s\"}", snapshot);
+        /* Dirty pack state left on the shared context must not corrupt readback. */
+        owe_egl_make_current(app.egl);
+        glPixelStorei(GL_PACK_ROW_LENGTH, 7);
+        glPixelStorei(GL_PACK_SKIP_PIXELS, 3);
         command(line);
         FILE *file = fopen(snapshot, "rb");
         CHECK(file && fscanf(file, "%2s %d %d %d", magic, &w, &h, &max) == 4);

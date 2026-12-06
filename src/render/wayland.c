@@ -1,5 +1,6 @@
 #include "wayland.h"
 
+#include <errno.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -536,6 +537,59 @@ int owe_wayland_dispatch(struct owe_wayland *wl) {
 
 int owe_wayland_dispatch_pending(struct owe_wayland *wl) {
     return wl ? wl_display_dispatch_pending(wl->display) : -1;
+}
+
+/* Arm libwayland's read queue before poll(). Returns 0 when ready to poll,
+ * 1 when queued events were dispatched (caller should re-render before sleeping),
+ * and -1 on display error. */
+int owe_wayland_prepare_read(struct owe_wayland *wl, bool *want_write) {
+    bool dispatched = false;
+    if (!wl || !wl->display) {
+        return -1;
+    }
+    if (want_write) *want_write = false;
+    while (wl_display_prepare_read(wl->display) != 0) {
+        if (wl_display_dispatch_pending(wl->display) < 0) {
+            return -1;
+        }
+        dispatched = true;
+    }
+    if (dispatched) {
+        wl_display_cancel_read(wl->display);
+        return 1;
+    }
+    if (wl_display_flush(wl->display) < 0) {
+        if (errno == EAGAIN) {
+            if (want_write) *want_write = true;
+        } else {
+            wl_display_cancel_read(wl->display);
+            return -1;
+        }
+    }
+    return 0;
+}
+
+void owe_wayland_cancel_read(struct owe_wayland *wl) {
+    if (wl && wl->display) {
+        wl_display_cancel_read(wl->display);
+    }
+}
+
+int owe_wayland_finish_read(struct owe_wayland *wl, bool readable, bool writable) {
+    if (!wl || !wl->display) {
+        return -1;
+    }
+    if (readable) {
+        if (wl_display_read_events(wl->display) < 0) {
+            return -1;
+        }
+    } else {
+        wl_display_cancel_read(wl->display);
+    }
+    if (writable && wl_display_flush(wl->display) < 0 && errno != EAGAIN) {
+        return -1;
+    }
+    return wl_display_dispatch_pending(wl->display) < 0 ? -1 : 0;
 }
 
 void owe_wayland_flush(struct owe_wayland *wl) {

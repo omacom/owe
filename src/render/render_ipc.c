@@ -149,13 +149,38 @@ static void pending_reply(struct owe_render_ipc *ipc, int ok, const char *messag
     ipc->pending_deadline_ms = 0;
 }
 
-static void stop_feed(owe_app_t *app) {
+static void stop_feed_only(owe_app_t *app) {
     if (app && app->feeding) {
         owe_feed_stop(app->feed);
         app->feeding = false;
-        owe_mpv_set_paused(app->mpv, app->paused);
         owe_mpv_set_muted(app->mpv, false);
+    }
+}
+
+static void stop_feed(owe_app_t *app) {
+    if (app && app->feeding) {
+        stop_feed_only(app);
+        owe_mpv_set_paused(app->mpv, app->paused);
         owe_app_request_render();
+    }
+}
+
+static void start_feed(owe_app_t *app) {
+    if (app && app->feed) {
+        owe_still_unload(app->transition);
+        owe_feed_start(app->feed);
+        app->feeding = true;
+        app->paused = false;
+        owe_mpv_set_muted(app->mpv, true);
+        owe_mpv_set_paused(app->mpv, !owe_feed_has_clients(app->feed));
+    }
+}
+
+static void pause_playback(owe_app_t *app) {
+    if (app) {
+        app->paused = true;
+        stop_feed(app);
+        owe_mpv_set_paused(app->mpv, true);
     }
 }
 
@@ -358,11 +383,7 @@ static void handle_command(void *context, struct owe_ipc_client *c, const char *
         }
         send_ok(c, NULL);
     } else if (strcmp(cmd, "pause") == 0) {
-        if (app) {
-            stop_feed(app);
-            app->paused = true;
-            owe_mpv_set_paused(app->mpv, true);
-        }
+        pause_playback(app);
         send_ok(c, NULL);
     } else if (strcmp(cmd, "resume") == 0) {
         if (app) {
@@ -372,21 +393,14 @@ static void handle_command(void *context, struct owe_ipc_client *c, const char *
         }
         send_ok(c, NULL);
     } else if (strcmp(cmd, "feed") == 0) {
-        if (app && app->feed) {
-            owe_still_unload(app->transition);
-            owe_feed_start(app->feed);
-            app->feeding = true;
-            app->paused = false;
-            owe_mpv_set_muted(app->mpv, true);
-            owe_mpv_set_paused(app->mpv, false);
-        }
+        start_feed(app);
         send_ok(c, NULL);
     } else if (strcmp(cmd, "feed-stop") == 0) {
         stop_feed(app);
         send_ok(c, NULL);
     } else if (strcmp(cmd, "stop") == 0 || strcmp(cmd, "park") == 0) {
         if (app) {
-            stop_feed(app);
+            stop_feed_only(app);
             owe_mpv_stop(app->mpv);
             owe_still_unload(app->transition);
             owe_still_unload(app->still);

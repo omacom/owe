@@ -385,6 +385,8 @@ void owe_egl_clear_output(struct owe_egl *egl, struct owe_output *out, float r, 
     if (owe_egl_prepare_output(egl, out) != 0) {
         return;
     }
+    glDisable(GL_SCISSOR_TEST);
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
     glClearColor(r, g, b, a);
     glClear(GL_COLOR_BUFFER_BIT);
 }
@@ -400,8 +402,13 @@ unsigned int owe_egl_tex_from_rgba(struct owe_egl *egl, const uint8_t *rgba, int
         OWE_ERROR("Image exceeds the texture size limit: %dx%d, limit %d", w, h, max_size);
         return 0;
     }
-    /* Clear prior errors so this upload reports its own failure. */
+    /* Clear prior errors and reset unpack state that libmpv may have changed. */
     while (glGetError() != GL_NO_ERROR) {}
+    glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+    glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+    glPixelStorei(GL_UNPACK_SKIP_PIXELS, 0);
+    glPixelStorei(GL_UNPACK_SKIP_ROWS, 0);
     glGenTextures(1, &tex);
     glBindTexture(GL_TEXTURE_2D, tex);
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
@@ -456,12 +463,18 @@ void owe_egl_draw_texture(struct owe_egl *egl, struct owe_output *out, unsigned 
         off_v = (1.0f - scale_v) * 0.5f;
     }
     b = &egl->blit;
+    glDisable(GL_SCISSOR_TEST);
+    glDisable(GL_CULL_FACE);
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
     glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
     glClear(GL_COLOR_BUFFER_BIT);
     glDisable(GL_DEPTH_TEST);
     glDisable(GL_BLEND);
     glUseProgram(b->prog);
     glActiveTexture(GL_TEXTURE0);
+    if (egl->gles || epoxy_gl_version() >= 33) {
+        glBindSampler(0, 0);
+    }
     glBindTexture(GL_TEXTURE_2D, tex);
     glUniform1i(b->tex_loc, 0);
     glUniform1f(b->alpha_loc, alpha);
@@ -505,11 +518,17 @@ void owe_egl_draw_texture_overlay(struct owe_egl *egl, struct owe_output *out, u
         off_v = (1.0f - scale_v) * 0.5f;
     }
     b = &egl->blit;
+    glDisable(GL_SCISSOR_TEST);
+    glDisable(GL_CULL_FACE);
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
     glDisable(GL_DEPTH_TEST);
     glEnable(GL_BLEND);
     glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
     glUseProgram(b->prog);
     glActiveTexture(GL_TEXTURE0);
+    if (egl->gles || epoxy_gl_version() >= 33) {
+        glBindSampler(0, 0);
+    }
     glBindTexture(GL_TEXTURE_2D, tex);
     glUniform1i(b->tex_loc, 0);
     glUniform1f(b->alpha_loc, alpha);

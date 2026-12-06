@@ -96,13 +96,33 @@ static void check_api(EGLDisplay display, bool gles) {
     glGetIntegerv(GL_DRAW_BUFFER0, &draw_buffer);
     glGetIntegerv(GL_READ_BUFFER, &read_buffer);
     CHECK(draw_buffer == GL_BACK && read_buffer == GL_BACK);
-    /* The blit shader must draw the texture, not only compile. */
-    texture = owe_egl_tex_from_rgba(&egl, rgba, 1, 1);
+    /* The blit shader must draw the texture even after libmpv leaves scissor,
+     * cull, color mask, unpack, or sampler state modified on the shared context. */
+    const uint8_t rgba2x2[] = {
+        255, 0, 0, 255,   255, 0, 0, 255,
+        255, 0, 0, 255,   255, 0, 0, 255,
+    };
+    GLuint dirty_sampler = 0;
+    glPixelStorei(GL_UNPACK_ROW_LENGTH, 1);
+    glPixelStorei(GL_UNPACK_SKIP_PIXELS, 1);
+    glPixelStorei(GL_UNPACK_SKIP_ROWS, 1);
+    glEnable(GL_SCISSOR_TEST);
+    glScissor(0, 0, 1, 1);
+    glEnable(GL_CULL_FACE);
+    glCullFace(GL_FRONT_AND_BACK);
+    glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
+    if (gles || epoxy_gl_version() >= 33) {
+        glGenSamplers(1, &dirty_sampler);
+        glSamplerParameteri(dirty_sampler, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+        glBindSampler(0, dirty_sampler);
+    }
+    texture = owe_egl_tex_from_rgba(&egl, rgba2x2, 2, 2);
     CHECK(texture);
-    owe_egl_draw_texture(&egl, &drawn, texture, 1.0f, 1, 1);
+    owe_egl_draw_texture(&egl, &drawn, texture, 1.0f, 2, 2);
     uint8_t pixel[4] = {0};
-    glReadPixels(0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixel);
+    glReadPixels(1, 1, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixel);
     CHECK(pixel[0] == 255 && pixel[1] == 0 && pixel[2] == 0 && pixel[3] == 255);
+    if (dirty_sampler) glDeleteSamplers(1, &dirty_sampler);
     owe_egl_tex_free(&egl, texture);
     CHECK(glGetError() == GL_NO_ERROR);
     owe_egl_destroy_output(&egl, &drawn);
