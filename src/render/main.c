@@ -7,6 +7,7 @@
 #include <poll.h>
 #include <signal.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
@@ -94,6 +95,12 @@ int main(int argc, char **argv) {
     char feed_path[4096];
     bool verbose = false;
     int i;
+
+    /* Before Wayland or EGL. NVIDIA's driver can start threads inside
+     * eglInitialize (for example with __GL_THREADED_OPTIMIZATIONS=1), and
+     * setenv races with getenv on those threads. Other drivers ignore the
+     * variable. An existing value, including an empty one, is left alone. */
+    setenv("CUDA_DISABLE_PERF_BOOST", "1", 0);
 
     if (owe_socket_path_render(socket_path, sizeof(socket_path)) != 0) {
         fprintf(stderr, "owe-render: cannot resolve socket path\n");
