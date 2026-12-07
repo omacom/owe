@@ -147,6 +147,20 @@ static const char *default_hwdec_interop(const char *vendor, const char *rendere
     return NULL;
 }
 
+/* NVIDIA's proprietary driver raises the GPU to P2 for as long as a CUDA
+ * context exists. NVDEC uses CUDA, so a wallpaper loop stays at high clocks.
+ * Since driver 580.105.08, CUDA_DISABLE_PERF_BOOST=1 opts out. Older drivers
+ * ignore the variable. A value already in the environment is left alone. */
+static void disable_cuda_perf_boost(const char *vendor) {
+    if (!cuda_interop_only(vendor) || getenv("CUDA_DISABLE_PERF_BOOST")) {
+        return;
+    }
+    if (setenv("CUDA_DISABLE_PERF_BOOST", "1", 0) != 0) {
+        return;
+    }
+    OWE_INFO("NVIDIA GL sets CUDA_DISABLE_PERF_BOOST=1 so a CUDA context does not pin the GPU in P2");
+}
+
 /* Omarchy's NVIDIA setup sets LIBVA_DRIVER_NAME=nvidia for the session. When
  * GL renders on the Intel or AMD GPU of a hybrid laptop, that name sends
  * VA-API to the NVIDIA GPU. Without it, libva loads the driver of the GPU
@@ -236,8 +250,10 @@ struct owe_mpv *owe_mpv_new(struct owe_wayland *wl) {
     gl_params.get_proc_address_ctx = m;
     vendor = (const char *)glGetString(GL_VENDOR);
     renderer = (const char *)glGetString(GL_RENDERER);
-    /* Before mpv starts its threads, which read the environment. */
+    /* Before mpv starts its threads, which read the environment. CUDA reads
+     * CUDA_DISABLE_PERF_BOOST when it creates a context. */
     drop_nvidia_va_driver(vendor, renderer);
+    disable_cuda_perf_boost(vendor);
     if (pipe2(m->wakeup_pipe, O_NONBLOCK | O_CLOEXEC) != 0) {
         free(m);
         return NULL;

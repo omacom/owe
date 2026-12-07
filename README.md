@@ -277,6 +277,9 @@ media is silent. Source files remain intact.
   `LIBVA_DRIVER_NAME=nvidia`, so a hybrid laptop decodes on the GPU that
   renders. On NVIDIA's proprietary driver, it uses the CUDA interop with
   `nvdec,nvdec-copy` so libmpv does not also initialize `libva-nvidia-driver`.
+  A CUDA context holds that GPU in the P2 performance state, so the renderer
+  sets `CUDA_DISABLE_PERF_BOOST=1` before CUDA starts unless the variable is
+  already set. Drivers older than 580.105.08 ignore it.
   Nouveau decodes in software, because its video decoder needs
   firmware that `linux-firmware` does not ship. Other GPUs use
   `hwdec=auto-safe`. Override the decoder with the `OWE_HWDEC` environment

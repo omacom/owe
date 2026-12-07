@@ -21,7 +21,11 @@ sized `width*scale` by `height*scale` and the surface carries
 `buffer_scale=scale`.
 
 `libmpv` options are forced in code. User `mpv.conf` never loads.
-`hwdec` defaults to `auto-safe` and `OWE_HWDEC` overrides it.
+`hwdec` defaults to `vaapi,vaapi-copy` on Intel and AMD,
+`nvdec,nvdec-copy` on NVIDIA's proprietary driver, `no` on Nouveau, and
+`auto-safe` otherwise. `OWE_HWDEC` overrides it. On NVIDIA, the renderer
+sets `CUDA_DISABLE_PERF_BOOST=1` before CUDA starts unless that variable
+is already set, so a decode context does not hold the GPU in P2.
 Audio plays through the default audio output. `panscan=1.0` crops
 video to cover the output at its native aspect ratio.
 

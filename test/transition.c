@@ -294,6 +294,20 @@ int main(void) {
     unsetenv("LIBVA_DRIVER_NAME");
     verify(kept_on_nvidia && dropped_on_intel && kept_other_driver,
            "Intel GL drops only LIBVA_DRIVER_NAME=nvidia");
+    unsetenv("CUDA_DISABLE_PERF_BOOST");
+    disable_cuda_perf_boost("NVIDIA Corporation");
+    bool set_on_nvidia = getenv("CUDA_DISABLE_PERF_BOOST") &&
+                         strcmp(getenv("CUDA_DISABLE_PERF_BOOST"), "1") == 0;
+    setenv("CUDA_DISABLE_PERF_BOOST", "0", 1);
+    disable_cuda_perf_boost("NVIDIA Corporation");
+    bool kept_user = getenv("CUDA_DISABLE_PERF_BOOST") &&
+                     strcmp(getenv("CUDA_DISABLE_PERF_BOOST"), "0") == 0;
+    unsetenv("CUDA_DISABLE_PERF_BOOST");
+    disable_cuda_perf_boost("Intel");
+    disable_cuda_perf_boost(NULL);
+    bool skipped_others = getenv("CUDA_DISABLE_PERF_BOOST") == NULL;
+    verify(set_on_nvidia && kept_user && skipped_others,
+           "NVIDIA GL sets CUDA_DISABLE_PERF_BOOST unless it is already set");
     CHECK(mkdtemp(root));
     make_media();
     int rc = init_display();
