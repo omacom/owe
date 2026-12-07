@@ -273,14 +273,23 @@ int main(void) {
            strcmp(default_hwdec("AMD", "AMD Radeon 860M Graphics (radeonsi, krackan1, ACO)"), "vaapi,vaapi-copy") == 0 &&
            strcmp(default_hwdec("NVIDIA Corporation", "NVIDIA GeForce RTX 4070 Ti/PCIe/SSE2"), "nvdec,nvdec-copy") == 0 &&
            strcmp(default_hwdec("Mesa", "llvmpipe (LLVM 21.1.8, 256 bits)"), "auto-safe") == 0 &&
+           strcmp(default_hwdec("Mesa", "zink Vulkan 1.4(NVIDIA GeForce RTX 3060 (NVK GA106))"), "auto-safe") == 0 &&
+           strcmp(default_hwdec("Mesa", "NV"), "auto-safe") == 0 &&
+           strcmp(default_hwdec("Mesa", "NV1234"), "auto-safe") == 0 &&
            strcmp(default_hwdec(NULL, NULL), "auto-safe") == 0,
            "Intel/AMD use VA-API, NVIDIA uses NVDEC, other GPUs keep auto-safe");
-    verify(strcmp(default_hwdec("nouveau", "NVE4"), "no") == 0, "Nouveau GL decodes in software");
+    verify(strcmp(default_hwdec("nouveau", "NVE4"), "no") == 0 &&
+           strcmp(default_hwdec("Mesa", "NVE7"), "no") == 0 &&
+           strcmp(default_hwdec("Mesa", "NVE4"), "no") == 0 &&
+           strcmp(default_hwdec("Mesa", "NV137"), "no") == 0 &&
+           strcmp(default_hwdec("Mesa", "Gallium 0.4 on NVE7"), "no") == 0,
+           "Nouveau GL decodes in software");
     verify(strcmp(default_hwdec_interop("Intel", "Mesa Intel(R) Arc(tm) B390 (PTL)", NULL), "vaapi") == 0 &&
            strcmp(default_hwdec_interop("NVIDIA Corporation", "NVIDIA GeForce RTX 2080 SUPER/PCIe/SSE2", NULL), "cuda") == 0 &&
            default_hwdec_interop("NVIDIA Corporation", "NVIDIA GeForce RTX 2080 SUPER/PCIe/SSE2", "vaapi") == NULL &&
            strcmp(default_hwdec_interop("NVIDIA Corporation", "NVIDIA GeForce RTX 2080 SUPER/PCIe/SSE2", "no"), "no") == 0 &&
            strcmp(default_hwdec_interop("nouveau", "NVE4", NULL), "no") == 0 &&
+           strcmp(default_hwdec_interop("Mesa", "NVE7", NULL), "no") == 0 &&
            default_hwdec_interop("Broadcom", "V3D 7.1.10.2", NULL) == NULL,
            "hwdec interop matches the selected GPU and respects OWE_HWDEC overrides");
     setenv("LIBVA_DRIVER_NAME", "nvidia", 1);
