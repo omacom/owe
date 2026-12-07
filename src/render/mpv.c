@@ -176,6 +176,22 @@ static const char *default_hwdec_interop(const char *vendor, const char *rendere
     return NULL;
 }
 
+/* owe-render's main sets CUDA_DISABLE_PERF_BOOST before any driver thread
+ * starts. Announce that only when NVIDIA will create a CUDA context.
+ * hwdec=no does not. A value other than 1 was chosen by the user. */
+static bool cuda_perf_boost_disabled(const char *vendor, const char *hwdec) {
+    const char *boost = getenv("CUDA_DISABLE_PERF_BOOST");
+    return cuda_interop_only(vendor) && hwdec && strcmp(hwdec, "no") != 0 &&
+           boost && strcmp(boost, "1") == 0;
+}
+
+static void log_cuda_perf_boost(const char *vendor, const char *hwdec) {
+    if (!cuda_perf_boost_disabled(vendor, hwdec)) {
+        return;
+    }
+    OWE_INFO("NVIDIA GL sets CUDA_DISABLE_PERF_BOOST=1 so a CUDA context does not pin the GPU in P2");
+}
+
 /* Omarchy's NVIDIA setup sets LIBVA_DRIVER_NAME=nvidia for the session. When
  * GL renders on the Intel or AMD GPU of a hybrid laptop, that name sends
  * VA-API to the NVIDIA GPU. Without it, libva loads the driver of the GPU
@@ -281,8 +297,10 @@ struct owe_mpv *owe_mpv_new(struct owe_wayland *wl) {
     mpv_request_log_messages(m->handle, "warn");
     set_opt(m->handle, "vo", "libmpv");
     const char *hwdec_override = getenv("OWE_HWDEC");
-    set_opt(m->handle, "hwdec",
-            hwdec_override && *hwdec_override ? hwdec_override : default_hwdec(vendor, renderer));
+    const char *hwdec_choice = hwdec_override && *hwdec_override ? hwdec_override
+                                                                 : default_hwdec(vendor, renderer);
+    set_opt(m->handle, "hwdec", hwdec_choice);
+    log_cuda_perf_boost(vendor, hwdec_choice);
     /* A video wallpaper plays its audio track through the default output.
      * Cover art stays off, and a session with no audio server keeps a null
      * output instead of failing the track. */

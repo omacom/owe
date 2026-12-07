@@ -303,6 +303,19 @@ int main(void) {
     unsetenv("LIBVA_DRIVER_NAME");
     verify(kept_on_nvidia && dropped_on_intel && kept_other_driver,
            "Intel GL drops only LIBVA_DRIVER_NAME=nvidia");
+    setenv("CUDA_DISABLE_PERF_BOOST", "1", 1);
+    verify(cuda_perf_boost_disabled("NVIDIA Corporation", "nvdec,nvdec-copy") &&
+           !cuda_perf_boost_disabled("NVIDIA Corporation", "no") &&
+           !cuda_perf_boost_disabled("Intel", "nvdec,nvdec-copy") &&
+           !cuda_perf_boost_disabled(NULL, "nvdec,nvdec-copy"),
+           "the P2 opt-out is logged only when NVIDIA will create a CUDA context");
+    setenv("CUDA_DISABLE_PERF_BOOST", "0", 1);
+    bool user_keeps_boost = !cuda_perf_boost_disabled("NVIDIA Corporation", "nvdec,nvdec-copy");
+    setenv("CUDA_DISABLE_PERF_BOOST", "", 1);
+    bool empty_is_user_set = !cuda_perf_boost_disabled("NVIDIA Corporation", "nvdec,nvdec-copy");
+    unsetenv("CUDA_DISABLE_PERF_BOOST");
+    verify(user_keeps_boost && empty_is_user_set,
+           "CUDA_DISABLE_PERF_BOOST=0 or an empty value is not the default opt-out");
     CHECK(mkdtemp(root));
     make_media();
     int rc = init_display();
