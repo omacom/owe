@@ -1,6 +1,6 @@
 unit_test = executable('owe-unit-test',
-  files('unit.c') + common_sources + yyjson_sources,
-  include_directories : [common_inc, yyjson_inc])
+  files('unit.c', '../src/daemon/shell.c') + common_sources + yyjson_sources,
+  include_directories : [common_inc, yyjson_inc, include_directories('../src/daemon')])
 
 test('unit', unit_test)
 
