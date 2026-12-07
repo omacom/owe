@@ -283,8 +283,8 @@ media is silent. Source files remain intact.
   that are not NVIDIA's, ignore it. `CUDA_DISABLE_PERF_BOOST=0`, for example
   in an `owed.service` drop-in, restores the driver's P2 boost when a heavy
   wallpaper stutters.
-  Nouveau decodes in software, because its video decoder needs
-  firmware that `linux-firmware` does not ship. Other GPUs use
+  Nouveau decodes in software, because its VA-API driver crashes the
+  renderer even when video firmware is installed. Other GPUs use
   `hwdec=auto-safe`. Override the decoder with the `OWE_HWDEC` environment
   variable.
 - The renderer uses desktop OpenGL 3.2 or later. If the driver has no

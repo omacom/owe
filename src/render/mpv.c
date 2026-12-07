@@ -152,9 +152,8 @@ static bool nouveau_gl(const char *vendor, const char *renderer) {
  * failed VA-API fell through to nvdec-copy, which wakes the NVIDIA GPU of a
  * hybrid laptop. On NVIDIA's proprietary driver, NVDEC uses CUDA directly
  * without going through libva-nvidia-driver (which can also keep the GPU
- * pinned in P2 while parked). Nouveau decodes video only with firmware that
- * linux-firmware does not ship. Without it, its VA-API driver crashed the
- * renderer with SIGBUS instead of returning an error. */
+ * pinned in P2 while parked). Nouveau's VA-API driver crashes the renderer
+ * with SIGBUS or SIGSEGV, with or without extracted video firmware. */
 static const char *default_hwdec(const char *vendor, const char *renderer) {
     if (vaapi_interop_only(vendor, renderer)) return "vaapi,vaapi-copy";
     if (cuda_interop_only(vendor)) return "nvdec,nvdec-copy";
@@ -189,7 +188,7 @@ static void log_cuda_perf_boost(const char *vendor, const char *hwdec) {
     if (!cuda_perf_boost_disabled(vendor, hwdec)) {
         return;
     }
-    OWE_INFO("NVIDIA GL sets CUDA_DISABLE_PERF_BOOST=1 so a CUDA context does not pin the GPU in P2");
+    OWE_INFO("CUDA_DISABLE_PERF_BOOST=1 is active on NVIDIA GL so a CUDA context does not pin the GPU in P2");
 }
 
 /* Omarchy's NVIDIA setup sets LIBVA_DRIVER_NAME=nvidia for the session. When
@@ -297,10 +296,8 @@ struct owe_mpv *owe_mpv_new(struct owe_wayland *wl) {
     mpv_request_log_messages(m->handle, "warn");
     set_opt(m->handle, "vo", "libmpv");
     const char *hwdec_override = getenv("OWE_HWDEC");
-    const char *hwdec_choice = hwdec_override && *hwdec_override ? hwdec_override
-                                                                 : default_hwdec(vendor, renderer);
-    set_opt(m->handle, "hwdec", hwdec_choice);
-    log_cuda_perf_boost(vendor, hwdec_choice);
+    set_opt(m->handle, "hwdec",
+            hwdec_override && *hwdec_override ? hwdec_override : default_hwdec(vendor, renderer));
     /* A video wallpaper plays its audio track through the default output.
      * Cover art stays off, and a session with no audio server keeps a null
      * output instead of failing the track. */
@@ -361,6 +358,7 @@ struct owe_mpv *owe_mpv_new(struct owe_wayland *wl) {
     }
     char *hwdec = mpv_get_property_string(m->handle, "hwdec");
     OWE_INFO("mpv requested hwdec=%s", hwdec ? hwdec : "unknown");
+    log_cuda_perf_boost(vendor, hwdec);
     mpv_free(hwdec);
     check_fence_leak(m);
     rparams[nparams].type = MPV_RENDER_PARAM_API_TYPE;

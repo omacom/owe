@@ -85,10 +85,14 @@ int owed_supervisor_fade(struct owed_supervisor *s, int ms) { (void)s; (void)ms;
 static int shell_plugin_calls;
 static bool shell_plugin_enabled;
 static bool shell_plugin_fail;
+static int shell_plugin_delay_ms;
 
 int owed_shell_plugin_set(bool enabled) {
     shell_plugin_calls++;
     shell_plugin_enabled = enabled;
+    if (shell_plugin_delay_ms > 0) {
+        usleep((useconds_t)shell_plugin_delay_ms * 1000);
+    }
     return shell_plugin_fail ? -1 : 0;
 }
 
@@ -336,6 +340,15 @@ int main(void) {
     owed_app_apply_policy();
     CHECK(shell_plugin_calls == calls + 2 && g_app.shell_retry_at_ms > before &&
           g_app.shell_retry_at_ms <= before + SHELL_START_RETRY_MS + 500);
+    /* A slow failing shell call still waits the full retry delay after returning. */
+    g_app.shell_retry_at_ms = 0;
+    shell_plugin_delay_ms = 120;
+    owed_app_apply_policy();
+    int64_t after = monotonic_ms();
+    shell_plugin_delay_ms = 0;
+    CHECK(shell_plugin_calls == calls + 3 &&
+          g_app.shell_retry_at_ms >= after + SHELL_START_RETRY_MS - 50 &&
+          g_app.shell_retry_at_ms <= after + SHELL_START_RETRY_MS + 500);
     g_app.shell_start_until_ms = 0;
     shell_plugin_fail = false;
     g_app.shell_retry_at_ms = 0;

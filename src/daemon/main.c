@@ -305,6 +305,7 @@ static int switch_to_shell(void) {
     }
     if (app->shell_enabled != 1 && owed_shell_plugin_set(true) != 0) {
         if (held) owed_supervisor_resume(app->supervisor);
+        now = monotonic_ms();
         if (shell_starting()) {
             OWE_INFO("shell not up yet, the still waits for it");
             app->shell_retry_at_ms = now + SHELL_START_RETRY_MS;
