@@ -10,10 +10,12 @@ struct owe_mpv *owe_mpv_new(struct owe_wayland *wl);
 void owe_mpv_free(struct owe_mpv *m);
 
 int owe_mpv_load(struct owe_mpv *m, const char *path, bool loop);
+int owe_mpv_load_chained(struct owe_mpv *m, const char *path, const char *next_loop);
 void owe_mpv_stop(struct owe_mpv *m);
 void owe_mpv_set_paused(struct owe_mpv *m, bool paused);
 void owe_mpv_set_muted(struct owe_mpv *m, bool muted);
 bool owe_mpv_eof(struct owe_mpv *m);
+bool owe_mpv_next_failed(struct owe_mpv *m);
 
 bool owe_mpv_has_video(struct owe_mpv *m);
 bool owe_mpv_is_paused(struct owe_mpv *m);

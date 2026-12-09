@@ -35,12 +35,14 @@ server.listen()
 log = (root / "commands.jsonl").open("a")
 state = {"status": "ok", "paused": False, "path": "", "kind": "", "outputs": 1,
          "ready": False, "error": "", "has_transition": False,
-         "transition_busy": False, "transition_done": False, "presented": 0}
+         "transition_busy": False, "transition_done": False, "presented": 0,
+         "intro": False, "next_failed": False}
 # Whether the surface has something to show, and so swaps a frame at every status;
 # a no-swap file holds its frames back, as a failing swap would.
 showing = False
 pending = None
 intro_end = None
+intro_next = None
 transition_end = None
 while True:
     client, _ = server.accept()
@@ -63,6 +65,9 @@ while True:
             if request.get("once"):
                 state["presented"] = 0
             intro_end = time.monotonic() + 0.3 if request.get("once") else None
+            intro_next = request.get("next") if (request.get("once") or request.get("prepare")) else None
+            state["intro"] = bool(request.get("once"))
+            state["next_failed"] = False
             state["eof"] = False
             state.update(has_transition=bool(request.get("from")), transition_busy=False,
                          transition_done=False)
@@ -91,16 +96,19 @@ while True:
         elif command == "intro-show":
             pass
         elif command == "park":
-            pending = intro_end = transition_end = None
-            state.update(path="", kind="", ready=False, paused=False, has_transition=False)
+            pending = intro_end = intro_next = transition_end = None
+            state.update(path="", kind="", ready=False, paused=False, has_transition=False,
+                         intro=False, next_failed=False)
         elif command == "intro-start":
             showing = True
             state["presented"] = 0
             state["paused"] = False
+            state["intro"] = True
             intro_end = time.monotonic() + 0.3
         elif command == "intro-hold":
             showing = True
             state["presented"] = 0
+            state["intro"] = True
         elif command == "intro-finish":
             state.update(has_transition=True, transition_busy=False, transition_done=False)
             transition_end = time.monotonic() + 0.3
@@ -108,7 +116,14 @@ while True:
             if showing and not (root / "no-swap").exists():
                 state["presented"] += 1
             if intro_end and time.monotonic() >= intro_end:
-                state["eof"] = True
+                if intro_next and "reject" not in intro_next and "bad" not in intro_next and "nochain" not in intro_next:
+                    state.update(path=intro_next, kind="video", ready=True, intro=False, eof=False)
+                    intro_end = intro_next = None
+                elif intro_next and "bad" in intro_next:
+                    state.update(eof=True, next_failed=True)
+                    intro_end = intro_next = None
+                else:
+                    state["eof"] = True
             if transition_end and time.monotonic() >= transition_end:
                 state["transition_done"] = True
             if pending and time.monotonic() >= pending[0]:
@@ -292,10 +307,38 @@ def main():
                       "the background link keeps naming the still")
 
                 # An intro still plays from a still whose loop is playing, and
-                # the loop comes back once the intro ends.
+                # hands straight off to the loop without fading to the still.
+                commands_before_loop_intro = len(commands_path.read_text().splitlines())
                 result = subprocess.run(cli + ["intro", "good.mp4"], env=env, cwd=root,
                                         capture_output=True, text=True, timeout=15)
                 check(result.returncode == 0, "a still with a theme loop still plays its intro", result.stderr)
+                loop_intro_cmds = [json.loads(line) for line in
+                                   commands_path.read_text().splitlines()[commands_before_loop_intro:]]
+                check(any(c.get("cmd") == "load" and c.get("once") and
+                          c.get("next", "").endswith("backgrounds/loops/road.mp4") for c in loop_intro_cmds),
+                      "the intro load chains its eligible theme loop", json.dumps(loop_intro_cmds))
+                check(not any(c.get("cmd") == "intro-finish" for c in loop_intro_cmds),
+                      "an intro with an eligible theme loop skips fading to the still", json.dumps(loop_intro_cmds))
+                status = call(daemon_socket, "status")
+                check(status["source_path"].endswith("backgrounds/loops/road.mp4") and
+                      status["loaded_path"].endswith("backgrounds/loops/road.mp4") and
+                      status["media_ready"] is True,
+                      "the theme loop is immediately active after the chained intro", json.dumps(status))
+
+                # A still whose theme loop fails during an intro still finishes
+                # the intro cleanly and falls back to the still.
+                (root / "backgrounds/bad-road.png").write_bytes(b"test")
+                (root / "backgrounds/loops/bad-road.mp4").write_bytes(b"test")
+                check(call(daemon_socket, "set", path=str(root / "backgrounds/bad-road.png"))["status"] == "ok",
+                      "daemon accepts a still with a bad theme loop")
+                result = subprocess.run(cli + ["intro", "good.mp4"], env=env, cwd=root,
+                                        capture_output=True, text=True, timeout=15)
+                check(result.returncode == 0, "an intro still finishes when its chained loop fails", result.stderr)
+                status = call(daemon_socket, "status")
+                check(status["source_path"].endswith("backgrounds/bad-road.png"),
+                      "a failed chained theme loop falls back to its still", json.dumps(status))
+                check(call(daemon_socket, "set", path=str(root / "backgrounds/road.png"))["status"] == "ok",
+                      "restore road.png before refresh check")
                 resumed = False
                 deadline = time.monotonic() + 8
                 while time.monotonic() < deadline:
@@ -303,7 +346,7 @@ def main():
                         resumed = True
                         break
                     time.sleep(0.1)
-                check(resumed, "the theme loop resumes after the intro")
+                check(resumed, "the theme loop resumes after switching back to road.png")
 
                 # A refresh while the loop plays rebuilds the source from the
                 # still, and the loop comes back.

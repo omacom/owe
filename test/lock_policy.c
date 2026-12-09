@@ -5,7 +5,7 @@
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #x); exit(1); } } while (0)
 
 struct owed_power { bool locked; bool sleeping; bool battery; int fd; int64_t retry_at; };
-struct owed_hypr { bool locked; bool off; bool fullscreen; int event_fd; int monitor_refreshes; };
+struct owed_hypr { bool locked; bool off; bool fullscreen; bool animations_off; int event_fd; int monitor_refreshes; };
 struct owed_supervisor { int starts; int stops; bool feeding; bool paused; bool fail_start; bool fail_load; int loads; bool down; bool last_hold; bool late_ready; };
 static char covered_names[1024];
 static int skip_sends;
@@ -42,7 +42,7 @@ bool owed_hypr_locked(struct owed_hypr *h) { return h && h->locked; }
 bool owed_hypr_all_monitors_off(struct owed_hypr *h) { return h && h->off; }
 bool owed_hypr_any_fullscreen(struct owed_hypr *h) { return h && h->fullscreen; }
 bool owed_hypr_any_window_visible(struct owed_hypr *h) { (void)h; return false; }
-bool owed_hypr_animations_off(struct owed_hypr *h) { (void)h; return false; }
+bool owed_hypr_animations_off(struct owed_hypr *h) { return h && h->animations_off; }
 int owed_hypr_event_fd(struct owed_hypr *h) { return h ? h->event_fd : -1; }
 void owed_hypr_refresh_monitors(struct owed_hypr *h) { if (h) h->monitor_refreshes++; }
 int owed_render_is_alive(struct owed_supervisor *s) { return s != NULL && !s->down; }
@@ -1106,6 +1106,189 @@ int main(void) {
         CHECK(daemon_poll_timeout_ms(now, 0, false, false) == 5);
         g_app.intro_active = 0;
         g_app.intro_phase = OWE_INTRO_IDLE;
+    }
+
+    /* Intro -> theme loop handoff state machine:
+     * 1) Eligible loop chains seamlessly in the renderer without intro-finish
+     *    or cycling the shell background.
+     * 2) Non-EDL renderer hitting EOF with an eligible loop loads the loop
+     *    directly on the active renderer without intro-finish or shell churn.
+     * 3) Battery / animations-off / no-loop preserves the 750 ms fade-to-still.
+     * 4) Mid-intro battery switch or next_failed falls back cleanly to still.
+     * 5) Prepared intro loop mismatch invalidates reuse, and background switch
+     *    cancels cleanly without stale loop state. */
+    {
+        power.locked = power.sleeping = power.battery = false;
+        hypr.locked = hypr.off = hypr.fullscreen = hypr.animations_off = false;
+        renderer.fail_start = renderer.fail_load = renderer.down = false;
+        shell_plugin_fail = false;
+        g_app.shell_retry_at_ms = 0;
+        g_app.renderer_retry_at_ms = 0;
+        g_app.handoff_pending = false;
+        g_app.transition_release_pending = false;
+        g_app.login_intro_until_ms = 0;
+        g_app.loop_still[0] = '\0';
+        g_app.loop_failed[0] = '\0';
+        strcpy(g_app.source_path, "/theme/1-orbit.jpg");
+        strcpy(g_app.source_kind, "still");
+        strcpy(g_app.loop_path, "/theme/loops/1-orbit.mp4");
+        g_app.engine = OWE_ENGINE_SHELL;
+        g_app.shell_enabled = 1;
+        shell_plugin_enabled = true;
+        shell_plugin_calls = 0;
+        renderer.loads = 0;
+        renderer.down = true;
+        strcpy(supervisor_reply, "{\"status\":\"ok\"}");
+
+        /* Case 1: seamless EDL-chained handoff. */
+        CHECK(owed_app_start_intro("/theme/intros/1-orbit.mp4", false, false) == 0);
+        CHECK(strstr(supervisor_last, "\"next\":\"/theme/loops/1-orbit.mp4\"") != NULL);
+        CHECK(strcmp(g_app.intro_loop_path, "/theme/loops/1-orbit.mp4") == 0);
+        strcpy(supervisor_reply,
+               "{\"status\":\"ok\",\"ready\":true,\"error\":\"\",\"eof\":false,\"intro\":true,"
+               "\"path\":\"/theme/intros/1-orbit.mp4\",\"kind\":\"video\",\"presented\":1}");
+        owed_app_poll_intro();
+        CHECK(g_app.intro_phase == OWE_INTRO_PLAYING && g_app.engine == OWE_ENGINE_RENDERER);
+        CHECK(shell_plugin_calls == 1 && !shell_plugin_enabled);
+        supervisor_last[0] = '\0';
+        strcpy(supervisor_reply,
+               "{\"status\":\"ok\",\"ready\":true,\"error\":\"\",\"eof\":false,\"intro\":false,"
+               "\"path\":\"/theme/loops/1-orbit.mp4\",\"kind\":\"video\",\"presented\":72}");
+        owed_app_poll_intro();
+        CHECK(!owed_app_intro_active() && strcmp(owed_app_intro_result(), "ok") == 0);
+        CHECK(strstr(supervisor_last, "intro-finish") == NULL);
+        CHECK(g_app.engine == OWE_ENGINE_RENDERER && g_app.shell_enabled == 0);
+        CHECK(shell_plugin_calls == 1 && !shell_plugin_enabled);
+        CHECK(strcmp(g_app.source_path, "/theme/loops/1-orbit.mp4") == 0);
+        CHECK(strcmp(g_app.source_kind, "video") == 0);
+        CHECK(strcmp(g_app.loop_still, "/theme/1-orbit.jpg") == 0);
+        CHECK(strcmp(g_app.loaded_path, "/theme/loops/1-orbit.mp4") == 0);
+        CHECK(g_app.media_ready && !g_app.media_pending && renderer.loads == 0);
+
+        /* Case 2: Tier-2 fallback (renderer hit EOF without EDL-chaining). */
+        g_app.loop_still[0] = '\0';
+        strcpy(g_app.source_path, "/theme/1-orbit.jpg");
+        strcpy(g_app.source_kind, "still");
+        g_app.engine = OWE_ENGINE_SHELL;
+        g_app.shell_enabled = 1;
+        shell_plugin_enabled = true;
+        shell_plugin_calls = 0;
+        renderer.down = true;
+        renderer.loads = 0;
+        strcpy(supervisor_reply, "{\"status\":\"ok\"}");
+        CHECK(owed_app_start_intro("/theme/intros/1-orbit.mp4", false, false) == 0);
+        strcpy(supervisor_reply,
+               "{\"status\":\"ok\",\"ready\":true,\"error\":\"\",\"eof\":false,\"intro\":true,"
+               "\"path\":\"/theme/intros/1-orbit.mp4\",\"kind\":\"video\",\"presented\":1}");
+        owed_app_poll_intro();
+        CHECK(g_app.intro_phase == OWE_INTRO_PLAYING && shell_plugin_calls == 1);
+        supervisor_last[0] = '\0';
+        strcpy(supervisor_reply,
+               "{\"status\":\"ok\",\"ready\":true,\"error\":\"\",\"eof\":true,\"intro\":true,"
+               "\"next_failed\":false,\"path\":\"/theme/intros/1-orbit.mp4\",\"kind\":\"video\",\"presented\":72}");
+        owed_app_poll_intro();
+        CHECK(!owed_app_intro_active() && strcmp(owed_app_intro_result(), "ok") == 0);
+        CHECK(strstr(supervisor_last, "intro-finish") == NULL);
+        CHECK(g_app.engine == OWE_ENGINE_RENDERER && shell_plugin_calls == 1);
+        CHECK(renderer.loads == 1 && strcmp(g_app.loaded_path, "/theme/loops/1-orbit.mp4") == 0);
+        CHECK(strcmp(g_app.loop_still, "/theme/1-orbit.jpg") == 0);
+
+        /* Case 3: Ineligible loop (on battery) preserves fade-to-still. */
+        g_app.loop_still[0] = '\0';
+        strcpy(g_app.source_path, "/theme/1-orbit.jpg");
+        strcpy(g_app.source_kind, "still");
+        g_app.engine = OWE_ENGINE_SHELL;
+        g_app.shell_enabled = 1;
+        shell_plugin_enabled = true;
+        shell_plugin_calls = 0;
+        renderer.down = true;
+        power.battery = true;
+        strcpy(supervisor_reply, "{\"status\":\"ok\"}");
+        CHECK(owed_app_start_intro("/theme/intros/1-orbit.mp4", false, false) == 0);
+        CHECK(strstr(supervisor_last, "\"next\"") == NULL && !*g_app.intro_loop_path);
+        strcpy(supervisor_reply, "{\"status\":\"ok\",\"ready\":true,\"error\":\"\",\"eof\":false,\"intro\":true,\"presented\":1}");
+        owed_app_poll_intro();
+        strcpy(supervisor_reply, "{\"status\":\"ok\",\"ready\":true,\"error\":\"\",\"eof\":true,\"intro\":true,\"presented\":72}");
+        owed_app_poll_intro();
+        CHECK(g_app.intro_phase == OWE_INTRO_FINISHING);
+        CHECK(strstr(supervisor_last, "\"cmd\":\"intro-finish\"") != NULL);
+        strcpy(supervisor_reply, "{\"status\":\"ok\",\"ready\":true,\"error\":\"\",\"eof\":true,\"has_transition\":true,\"transition_done\":true}");
+        owed_app_poll_intro();
+        CHECK(!owed_app_intro_active() && g_app.engine == OWE_ENGINE_SHELL && shell_plugin_enabled);
+        power.battery = false;
+
+        /* Case 4: Unplugged onto battery MID-INTRO returns still to shell. */
+        g_app.engine = OWE_ENGINE_SHELL;
+        g_app.shell_enabled = 1;
+        shell_plugin_enabled = true;
+        renderer.down = true;
+        renderer.paused = false;
+        strcpy(supervisor_reply, "{\"status\":\"ok\"}");
+        CHECK(owed_app_start_intro("/theme/intros/1-orbit.mp4", false, false) == 0);
+        strcpy(supervisor_reply, "{\"status\":\"ok\",\"ready\":true,\"error\":\"\",\"eof\":false,\"intro\":true,\"presented\":1}");
+        owed_app_poll_intro();
+        power.battery = true;
+        strcpy(supervisor_reply,
+               "{\"status\":\"ok\",\"ready\":true,\"error\":\"\",\"eof\":false,\"intro\":false,"
+               "\"path\":\"/theme/loops/1-orbit.mp4\",\"kind\":\"video\",\"presented\":72}");
+        owed_app_poll_intro();
+        CHECK(!owed_app_intro_active() && strcmp(owed_app_intro_result(), "ok") == 0);
+        CHECK(g_app.engine == OWE_ENGINE_SHELL && shell_plugin_enabled);
+        CHECK(strcmp(g_app.source_kind, "still") == 0 && !*g_app.loop_still);
+        CHECK(renderer.paused);
+        power.battery = false;
+        renderer.paused = false;
+
+        /* Case 5: Chained loop reports next_failed -> marks loop_failed and returns to still. */
+        g_app.engine = OWE_ENGINE_SHELL;
+        g_app.shell_enabled = 1;
+        shell_plugin_enabled = true;
+        renderer.down = true;
+        strcpy(supervisor_reply, "{\"status\":\"ok\"}");
+        CHECK(owed_app_start_intro("/theme/intros/1-orbit.mp4", false, false) == 0);
+        strcpy(supervisor_reply, "{\"status\":\"ok\",\"ready\":true,\"error\":\"\",\"eof\":false,\"intro\":true,\"presented\":1}");
+        owed_app_poll_intro();
+        strcpy(supervisor_reply,
+               "{\"status\":\"ok\",\"ready\":true,\"error\":\"\",\"eof\":true,\"intro\":true,"
+               "\"next_failed\":true,\"path\":\"/theme/intros/1-orbit.mp4\",\"kind\":\"video\",\"presented\":72}");
+        owed_app_poll_intro();
+        CHECK(!owed_app_intro_active() && strcmp(owed_app_intro_result(), "ok") == 0);
+        CHECK(strcmp(g_app.loop_failed, "/theme/loops/1-orbit.mp4") == 0);
+        CHECK(g_app.engine == OWE_ENGINE_SHELL && shell_plugin_enabled);
+        g_app.loop_failed[0] = '\0';
+
+        /* Case 6: Prepared intro chained with loop is not reused if animations turn off before start. */
+        {
+            char tmp_intro[] = "/tmp/owe-prep-loop-XXXXXX";
+            int fd = mkstemp(tmp_intro);
+            CHECK(fd >= 0 && write(fd, "intro", 5) == 5);
+            close(fd);
+            g_app.engine = OWE_ENGINE_SHELL;
+            g_app.shell_enabled = 1;
+            renderer.down = false;
+            strcpy(supervisor_reply, "{\"status\":\"ok\"}");
+            CHECK(owed_app_prepare_intro(tmp_intro) == 0);
+            CHECK(strstr(supervisor_last, "\"next\":\"/theme/loops/1-orbit.mp4\"") != NULL);
+            CHECK(strcmp(g_app.intro_prepared_loop, "/theme/loops/1-orbit.mp4") == 0);
+            hypr.animations_off = true;
+            CHECK(owed_app_start_intro(tmp_intro, false, false) == 0);
+            CHECK(strstr(supervisor_last, "\"cmd\":\"load\"") != NULL &&
+                  strstr(supervisor_last, "\"next\"") == NULL);
+            owed_app_stop_intro("intro cancelled");
+            hypr.animations_off = false;
+            unlink(tmp_intro);
+        }
+
+        /* Case 7: Background change mid-intro cancels cleanly without stale loop handoff. */
+        g_app.engine = OWE_ENGINE_SHELL;
+        g_app.shell_enabled = 1;
+        renderer.down = true;
+        strcpy(supervisor_reply, "{\"status\":\"ok\"}");
+        CHECK(owed_app_start_intro("/theme/intros/1-orbit.mp4", false, false) == 0);
+        CHECK(*g_app.intro_loop_path);
+        owed_app_on_background_changed("/other-still.png");
+        CHECK(!owed_app_intro_active() && !*g_app.intro_loop_path && !*g_app.loop_path);
+        CHECK(g_app.engine == OWE_ENGINE_SHELL);
     }
 
     owed_policy_free(g_app.policy);

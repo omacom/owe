@@ -145,7 +145,7 @@ Commands:
 Commands:
 
 - `{"cmd":"hello"}` — reply `{"status":"ok","version":1}`.
-- `{"cmd":"load","path":"/abs/file","kind":"video|still"}` — load media. `"once":true` and `"mute":true` load a one-shot intro. `"prepare":true` decodes a paused opening frame offscreen instead.
+- `{"cmd":"load","path":"/abs/file","kind":"video|still"}` — load media. `"once":true` and `"mute":true` load a one-shot intro. `"prepare":true` decodes a paused opening frame offscreen instead. Add `"next":"/abs/loop.mp4"` to a one-shot or prepared intro to chain directly into its matching theme loop without fading to a still.
 - Add `"from":"/abs/still.png"` to a video load to fade that still into the video. Add `"hold":true` to keep the still opaque over the playing video until `transition-start`.
 - Add `"async":true` to a still load for an immediate acknowledgement.
   Poll `status` until `ready` is true and `path` matches the request.
