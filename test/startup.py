@@ -281,3 +281,46 @@ exit 1
         finally:
             process.terminate()
             process.wait(timeout=8)
+
+# A prepared login intro for a still with a matching theme loop chains the loop
+# during startup preparation and hands straight off to the loop without fading
+# through the still or re-enabling the shell background.
+with tempfile.TemporaryDirectory(prefix='owe-start-') as directory:
+    root, env = stage(directory, 'still.png',
+                      '#!/bin/bash\necho "$*" >>"$XDG_RUNTIME_DIR/shell.log"\n')
+    bg_dir = root / 'backgrounds'
+    (bg_dir / 'loops').mkdir(parents=True)
+    (bg_dir / 'orbit.png').write_bytes(b'clip')
+    (bg_dir / 'loops/orbit.mp4').write_bytes(b'clip')
+    (root / 'omarchy/current/background').unlink()
+    (root / 'omarchy/current/background').symlink_to(bg_dir / 'orbit.png')
+    commands = root / 'commands.jsonl'
+    shell_log = root / 'shell.log'
+    with (root / 'daemon.log').open('w') as log:
+        process = subprocess.Popen([str(root / 'owed'), '--prepare-intro', str(root / 'intro.mp4')],
+                                   env=env, stdout=log, stderr=log)
+        try:
+            wait(lambda: (root / 'owe/owed.sock').exists(), 4, lambda: (root / 'daemon.log').read_text())
+            status = call(root / 'owe/owed.sock', 'status')
+            assert status['status'] == 'ok' and status['engine'] == 'none', status
+            sent = [json.loads(line) for line in commands.read_text().splitlines()]
+            loads = [c for c in sent if c['cmd'] == 'load']
+            assert len(loads) == 1 and loads[0].get('prepare') is True and \
+                   loads[0].get('next') == str(bg_dir / 'loops/orbit.mp4'), loads
+            reply = call(root / 'owe/owed.sock', 'intro', path=str(root / 'intro.mp4'), start='first-frame')
+            assert reply['status'] == 'ok', reply
+            wait(lambda: not call(root / 'owe/owed.sock', 'intro-status')['running'], 6,
+                 lambda: (root / 'daemon.log').read_text())
+            assert call(root / 'owe/owed.sock', 'intro-status')['result'] == 'ok', (root / 'daemon.log').read_text()
+            status = call(root / 'owe/owed.sock', 'status')
+            assert status['engine'] == 'renderer' and status['media_ready'] is True and \
+                   status['source_path'] == str(bg_dir / 'loops/orbit.mp4'), status
+            sent = [json.loads(line) for line in commands.read_text().splitlines()]
+            assert any(c['cmd'] == 'intro-start' for c in sent), sent
+            assert not any(c['cmd'] == 'intro-finish' for c in sent), sent
+            assert len([c for c in sent if c['cmd'] == 'load']) == 1, sent
+            assert shell_log.read_text().splitlines() == ['background setSuspended true'], shell_log.read_text()
+            print('a prepared login intro chains straight into its matching theme loop')
+        finally:
+            process.terminate()
+            process.wait(timeout=8)

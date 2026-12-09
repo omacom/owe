@@ -65,6 +65,8 @@ typedef struct owed_app {
     off_t intro_prepared_size;
     struct timespec intro_prepared_mtime;
     struct timespec intro_prepared_ctime;
+    /* The theme loop chained into the prepared intro, or empty. */
+    char intro_prepared_loop[4096];
     /* A login intro prepared at startup: until this time the shell keeps the
      * still it draws by itself, without a handoff the intro would undo. */
     int64_t login_intro_until_ms;
@@ -108,6 +110,8 @@ typedef struct owed_app {
     int intro_hold; /* 1 while an intro shows its first frame, paused, until asked to play */
     int64_t intro_hold_until_ms; /* when a held intro plays anyway */
     char intro_path[4096];
+    /* The theme loop eligible to follow the active intro, or empty. */
+    char intro_loop_path[4096];
     bool intro_shown; /* the intro's first frame reached the screen */
     bool intro_renderer_lost; /* the renderer restarted under the intro, which it no longer has */
     /* Requests answered once the intro's first frame is on screen, or the intro

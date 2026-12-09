@@ -31,6 +31,14 @@ struct owe_mpv {
     int repeats;
     /* The length of one copy, read from the file when it was loaded. */
     double copy_length;
+    /* Optional theme loop chained seamlessly after a one-shot intro via EDL. */
+    char next_path[4096];
+    double intro_length;
+    bool intro_chained;
+    bool intro_loop_chapter;
+    bool intro_handed_off;
+    bool next_failed;
+    int64_t playlist_pos;
     bool has_video;
     bool paused;
     bool pause_known;
@@ -388,6 +396,8 @@ struct owe_mpv *owe_mpv_new(struct owe_wayland *wl) {
     mpv_observe_property(m->handle, 2, "dwidth", MPV_FORMAT_INT64);
     mpv_observe_property(m->handle, 3, "dheight", MPV_FORMAT_INT64);
     mpv_observe_property(m->handle, 4, "hwdec-current", MPV_FORMAT_STRING);
+    mpv_observe_property(m->handle, 5, "chapter", MPV_FORMAT_INT64);
+    mpv_observe_property(m->handle, 6, "playlist-pos", MPV_FORMAT_INT64);
     OWE_INFO("libmpv ready");
     return m;
 }
@@ -521,6 +531,57 @@ static char *loop_edl(const char *path, int *copies) {
     return edl;
 }
 
+static char *chained_loop_edl(const char *intro, const char *loop, int *copies) {
+    size_t ilen = strlen(intro);
+    size_t llen = strlen(loop);
+    char ihead_buf[32];
+    char lhead_buf[32];
+    int ihead = snprintf(ihead_buf, sizeof(ihead_buf), "%%%zu%%", ilen);
+    int lhead = snprintf(lhead_buf, sizeof(lhead_buf), "%%%zu%%", llen);
+    size_t intro_bytes;
+    size_t per;
+    int n = LOOP_COPIES;
+    char *edl;
+    char *p;
+    if (ihead <= 0 || lhead <= 0) return NULL;
+    intro_bytes = (size_t)ihead + ilen + 1;
+    per = (size_t)lhead + llen + 1;
+    if (intro_bytes + 7 >= LOOP_EDL_MAX) return NULL;
+    if ((size_t)n * per + intro_bytes + 7 > LOOP_EDL_MAX) {
+        n = (int)((LOOP_EDL_MAX - 7 - intro_bytes) / per);
+    }
+    if (n < 1) return NULL;
+    edl = malloc(intro_bytes + (size_t)n * per + 8);
+    if (!edl) return NULL;
+    p = edl + sprintf(edl, "edl://");
+    memcpy(p, ihead_buf, (size_t)ihead);
+    p += ihead;
+    memcpy(p, intro, ilen);
+    p += ilen;
+    *p++ = ';';
+    for (int i = 0; i < n; i++) {
+        memcpy(p, lhead_buf, (size_t)lhead);
+        p += lhead;
+        memcpy(p, loop, llen);
+        p += llen;
+        *p++ = i + 1 < n ? ';' : '\0';
+    }
+    *copies = n;
+    return edl;
+}
+
+static void clear_chained_state(struct owe_mpv *m) {
+    m->next_path[0] = '\0';
+    m->intro_length = 0.0;
+    m->intro_chained = false;
+    m->intro_loop_chapter = false;
+    m->intro_handed_off = false;
+    m->next_failed = false;
+    m->playlist_pos = 0;
+}
+
+static void drain_mpv_events(struct owe_mpv *m, bool *resized_out);
+
 int owe_mpv_load(struct owe_mpv *m, const char *path, bool loop) {
     char *edl = NULL;
     int copies = 1;
@@ -533,6 +594,10 @@ int owe_mpv_load(struct owe_mpv *m, const char *path, bool loop) {
     if (loop && (length = loop_copy_length(path)) > 0 && (edl = loop_edl(path, &copies))) {
         cmd[1] = edl;
     }
+    m->intro_chained = false;
+    m->next_failed = false;
+    drain_mpv_events(m, NULL);
+    clear_chained_state(m);
     mpv_set_property_string(m->handle, "loop-file", loop ? "inf" : "no");
     rc = mpv_command(m->handle, cmd);
     free(edl);
@@ -555,12 +620,82 @@ int owe_mpv_load(struct owe_mpv *m, const char *path, bool loop) {
     return 0;
 }
 
+/* Chain a one-shot intro directly into its matching theme loop inside one EDL
+ * so the last intro frame runs straight into the loop's first frame without a
+ * decoder restart or held still. A pure-loop EDL is appended as the second
+ * playlist item so repeating after LOOP_COPIES never replays the intro. When
+ * either clip cannot play in an EDL, fall back to loading the intro alone. */
+int owe_mpv_load_chained(struct owe_mpv *m, const char *path, const char *next_loop) {
+    double intro_len;
+    double loop_len;
+    char *chained = NULL;
+    char *pure_loop = NULL;
+    int copies = 0;
+    int pure_copies = 0;
+    int rc;
+    if (!m || !path || !*path) {
+        return -1;
+    }
+    if (!next_loop || !*next_loop) {
+        return owe_mpv_load(m, path, false);
+    }
+    intro_len = loop_copy_length(path);
+    loop_len = intro_len > 0.0 ? loop_copy_length(next_loop) : 0.0;
+    if (intro_len <= 0.0 || loop_len <= 0.0) {
+        return owe_mpv_load(m, path, false);
+    }
+    chained = chained_loop_edl(path, next_loop, &copies);
+    pure_loop = loop_edl(next_loop, &pure_copies);
+    if (!chained || !pure_loop) {
+        free(chained);
+        free(pure_loop);
+        return owe_mpv_load(m, path, false);
+    }
+    m->intro_chained = false;
+    m->next_failed = false;
+    drain_mpv_events(m, NULL);
+    clear_chained_state(m);
+    mpv_set_property_string(m->handle, "loop-file", "no");
+    {
+        const char *cmd[] = { "loadfile", chained, "replace", NULL };
+        rc = mpv_command(m->handle, cmd);
+    }
+    if (rc >= 0) {
+        const char *append[] = { "loadfile", pure_loop, "append", NULL };
+        if (mpv_command(m->handle, append) < 0) {
+            OWE_WARN("failed to append pure loop playlist entry");
+        }
+    }
+    free(chained);
+    free(pure_loop);
+    if (rc < 0) {
+        OWE_ERROR("chained loadfile failed: %s", mpv_error_string(rc));
+        return owe_mpv_load(m, path, false);
+    }
+    snprintf(m->path, sizeof(m->path), "%s", path);
+    snprintf(m->next_path, sizeof(m->next_path), "%s", next_loop);
+    OWE_INFO("Intro chained into %d copies of %.3f s loop", copies, loop_len);
+    m->repeats = copies;
+    m->copy_length = loop_len;
+    m->intro_length = intro_len;
+    m->intro_chained = true;
+    m->error[0] = '\0';
+    m->has_video = true;
+    m->pause_known = false;
+    m->ready = false;
+    m->file_loaded = false;
+    m->has_frame = false;
+    m->eof = false;
+    return 0;
+}
+
 void owe_mpv_stop(struct owe_mpv *m) {
     const char *cmd[] = { "stop", NULL };
     if (!m) {
         return;
     }
     mpv_command(m->handle, cmd);
+    clear_chained_state(m);
     m->has_video = false;
     m->path[0] = '\0';
     m->repeats = 1;
@@ -598,6 +733,10 @@ void owe_mpv_set_muted(struct owe_mpv *m, bool muted) {
 
 bool owe_mpv_eof(struct owe_mpv *m) {
     return m && m->eof;
+}
+
+bool owe_mpv_next_failed(struct owe_mpv *m) {
+    return m && m->next_failed;
 }
 
 bool owe_mpv_has_video(struct owe_mpv *m) {
@@ -639,20 +778,24 @@ int owe_mpv_fd(struct owe_mpv *m) {
     return m ? m->wakeup_pipe[0] : -1;
 }
 
-bool owe_mpv_process_updates(struct owe_mpv *m) {
-    char buf[128];
-    uint64_t flags;
+static void drain_mpv_events(struct owe_mpv *m, bool *resized_out) {
     bool resized = false;
-    if (!m) {
-        return false;
-    }
-    while (read(m->wakeup_pipe[0], buf, sizeof(buf)) > 0) {
-    }
     for (;;) {
         mpv_event *event = mpv_wait_event(m->handle, 0);
         if (event->event_id == MPV_EVENT_NONE) break;
         if (event->event_id == MPV_EVENT_LOG_MESSAGE) log_message(event->data);
         if (event->event_id == MPV_EVENT_START_FILE) {
+            if (m->next_failed) {
+                m->file_loaded = false;
+                m->has_frame = false;
+                m->ready = false;
+                continue;
+            }
+            if (m->intro_handed_off) {
+                /* Playlist entry 1 is the pure loop EDL with no intro prefix. */
+                m->intro_length = 0.0;
+                mpv_set_property_string(m->handle, "loop-file", "inf");
+            }
             m->file_loaded = false;
             m->has_frame = false;
             m->ready = false;
@@ -660,12 +803,23 @@ bool owe_mpv_process_updates(struct owe_mpv *m) {
             m->has_video = true;
             m->error[0] = '\0';
         } else if (event->event_id == MPV_EVENT_FILE_LOADED) {
-            m->file_loaded = true;
+            if (!m->next_failed) m->file_loaded = true;
         } else if (event->event_id == MPV_EVENT_PROPERTY_CHANGE) {
             mpv_event_property *property = event->data;
             if (property && property->format == MPV_FORMAT_FLAG && property->data &&
                 strcmp(property->name, "eof-reached") == 0) {
-                m->eof = *(int *)property->data != 0;
+                if (!m->next_failed) m->eof = *(int *)property->data != 0;
+            } else if (property && strcmp(property->name, "playlist-pos") == 0) {
+                m->playlist_pos = property->format == MPV_FORMAT_INT64 && property->data
+                                      ? *(int64_t *)property->data : -1;
+            } else if (property && strcmp(property->name, "chapter") == 0) {
+                if (property->format == MPV_FORMAT_INT64 && property->data) {
+                    int64_t ch = *(int64_t *)property->data;
+                    if (m->intro_chained && m->file_loaded && !m->intro_handed_off &&
+                        m->playlist_pos == 0 && ch >= 1) {
+                        m->intro_loop_chapter = true;
+                    }
+                }
             } else if (property && strcmp(property->name, "dwidth") == 0) {
                 resized |= m->video_w != property_size(property);
                 m->video_w = property_size(property);
@@ -685,15 +839,54 @@ bool owe_mpv_process_updates(struct owe_mpv *m) {
                 m->has_video = false;
                 m->ready = false;
                 OWE_ERROR("Video playback failed: %s", m->error);
+            } else if (end && end->reason == MPV_END_FILE_REASON_EOF &&
+                       m->intro_chained && m->file_loaded && !m->intro_handed_off) {
+                /* The intro finished, but the chained loop produced no frame
+                 * (e.g. corrupt bitstream). Report EOF and let the daemon fall
+                 * back to the still instead of starting the appended loop item. */
+                const char *clr[] = { "playlist-clear", NULL };
+                m->intro_chained = false;
+                m->next_failed = true;
+                m->eof = true;
+                mpv_command(m->handle, clr);
+                OWE_WARN("Chained theme loop produced no frames: %s", m->next_path);
             }
         }
     }
+    if (resized_out) *resized_out = resized;
+}
+
+bool owe_mpv_process_updates(struct owe_mpv *m) {
+    char buf[128];
+    uint64_t flags;
+    bool resized = false;
+    if (!m) {
+        return false;
+    }
+    while (read(m->wakeup_pipe[0], buf, sizeof(buf)) > 0) {
+    }
+    drain_mpv_events(m, &resized);
     if (!m->ctx) {
         return false;
     }
     owe_egl_make_current(owe_app_get()->egl);
     flags = mpv_render_context_update(m->ctx);
-    if ((flags & MPV_RENDER_UPDATE_FRAME) && m->file_loaded) m->has_frame = true;
+    if ((flags & MPV_RENDER_UPDATE_FRAME) && m->file_loaded) {
+        m->has_frame = true;
+        if (m->intro_chained && m->intro_loop_chapter && !m->intro_handed_off) {
+            owe_app_t *app = owe_app_get();
+            m->intro_handed_off = true;
+            m->intro_chained = false;
+            snprintf(m->path, sizeof(m->path), "%s", m->next_path);
+            if (app) {
+                app->intro = false;
+                snprintf(app->current_path, sizeof(app->current_path), "%s", m->next_path);
+                snprintf(app->current_kind, sizeof(app->current_kind), "video");
+                owe_mpv_set_muted(m, app->feeding);
+            }
+            OWE_INFO("intro handed off to loop: %s", m->next_path);
+        }
+    }
     /* A frame drawn before mpv reported the video's size does not count as
      * ready. A paused video sends no further frame, so its size arriving
      * draws it again. */
@@ -872,11 +1065,16 @@ int owe_mpv_snapshot(struct owe_mpv *m, const char *path, int w, int h) {
  * 200 ms. No position exists before that frame. */
 double owe_mpv_time_pos(struct owe_mpv *m) {
     double pos = -1.0;
-    if (m && m->handle && m->ready) {
-        mpv_get_property(m->handle, "time-pos", MPV_FORMAT_DOUBLE, &pos);
+    if (m && m->handle && m->ready &&
+        mpv_get_property(m->handle, "time-pos", MPV_FORMAT_DOUBLE, &pos) >= 0) {
         /* A loop plays as copies of the file: report the position within
          * the copy on screen, as a file looped on its own would. */
-        if (pos > 0 && m->copy_length > 0) {
+        if (m->intro_handed_off && m->copy_length > 0) {
+            pos -= m->intro_length;
+            if (pos < 0.0) pos = 0.0;
+            pos = fmod(pos, m->copy_length);
+            if (m->copy_length - pos < 0.001) pos = 0.0;
+        } else if (!m->intro_chained && pos > 0 && m->copy_length > 0) {
             /* mpv sums the copies' starts, so a copy's first frame can sit a
              * hair below k copies and fold to almost a whole copy. */
             pos = fmod(pos, m->copy_length);
