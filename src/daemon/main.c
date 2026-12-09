@@ -1296,6 +1296,41 @@ static void check_media_ready(void) {
     }
 }
 
+/* Outside Hyprland, monitor dimensions come from owe-render status. Refresh
+ * them periodically during steady playback so hotplugging a larger display
+ * re-evaluates the original video instead of staying on a smaller cache entry. */
+static void refresh_render_output_size(void) {
+    owed_app_t *app = &g_app;
+    int hw = 0, hh = 0;
+    char reply[OWE_IPC_MAX_LINE];
+    if (app->engine != OWE_ENGINE_RENDERER || app->intro_active || app->media_pending ||
+        !owed_render_is_alive(app->supervisor)) {
+        return;
+    }
+    if (app->hypr) {
+        owed_hypr_max_output_size(app->hypr, &hw, &hh);
+        if (hw > 0 && hh > 0) {
+            return;
+        }
+    }
+    if (owed_supervisor_send(app->supervisor, "{\"cmd\":\"status\"}", reply, sizeof(reply)) != 0) {
+        return;
+    }
+    yyjson_doc *doc = yyjson_read(reply, strlen(reply), 0);
+    if (!doc) {
+        return;
+    }
+    yyjson_val *root = yyjson_doc_get_root(doc);
+    int mw = (int)yyjson_get_int(yyjson_obj_get(root, "max_width"));
+    int mh = (int)yyjson_get_int(yyjson_obj_get(root, "max_height"));
+    yyjson_doc_free(doc);
+    if (mw > 0 && mh > 0 && (mw != app->render_max_w || mh != app->render_max_h)) {
+        app->render_max_w = mw;
+        app->render_max_h = mh;
+        owed_app_apply_policy();
+    }
+}
+
 static char g_last_skip[1024];
 /* The current renderer has the list in g_last_skip. */
 static bool g_skip_synced;
@@ -1456,7 +1491,7 @@ void owed_app_apply_policy(void) {
         }
     }
     if (app->job) {
-        if (strcmp(app->loaded_kind, "video") == 0 && owed_policy_should_pause(app->policy))
+        if (strcmp(app->loaded_kind, "video") == 0)
             apply_playback_state();
         return;
     }
@@ -2070,6 +2105,7 @@ int main(int argc, char **argv) {
         if (need_periodic_tick()) {
             if (every_ms(&tick_ms, 2000)) {
                 owed_hypr_tick(g_app.hypr);
+                refresh_render_output_size();
                 if (g_app.engine == OWE_ENGINE_RENDERER && blocklist_active() != blocklisted) {
                     blocklisted = !blocklisted;
                     owed_policy_set_blocklisted(g_app.policy, blocklisted);

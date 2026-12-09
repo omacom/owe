@@ -1268,7 +1268,9 @@ int main(void) {
         CHECK(g_app.job == NULL && video_job_starts == jobs_disabled);
         CHECK(strcmp(g_app.loaded_path, "/themes/ristretto/0-launch.mp4") == 0);
 
-        /* Renderer status max_width/max_height fallback when Hyprland is absent. */
+        /* Renderer status max_width/max_height fallback when Hyprland is absent,
+         * including steady-state refresh on monitor hotplug and pause/resume
+         * while a downscale job is in flight. */
         g_app.config.video_downscale = true;
         g_app.config.video_max_width = 0;
         g_app.config.video_max_height = 0;
@@ -1283,9 +1285,28 @@ int main(void) {
                  "\"path\":\"/themes/ristretto/0-launch.mp4\",\"kind\":\"video\","
                  "\"max_width\":1920,\"max_height\":1080}");
         check_media_ready();
-        CHECK(g_app.render_max_w == 1920 && g_app.render_max_h == 1080);
+        CHECK(g_app.render_max_w == 1920 && g_app.render_max_h == 1080 && !g_app.media_pending);
         owed_app_apply_policy();
         CHECK(g_app.job != NULL && video_job_last_w == 1920 && video_job_last_h == 1080);
+
+        /* Both pause and resume must reach the renderer while a job runs. */
+        owed_policy_set_manual_pause(g_app.policy, true);
+        owed_app_on_policy_changed();
+        CHECK(renderer.paused);
+        owed_policy_set_manual_pause(g_app.policy, false);
+        owed_app_on_policy_changed();
+        CHECK(!renderer.paused);
+        cancel_job();
+
+        /* Periodic render output refresh outside Hyprland catches monitor growth
+         * after media_pending is false and re-evaluates against the larger size. */
+        snprintf(supervisor_reply, sizeof(supervisor_reply),
+                 "{\"status\":\"ok\",\"ready\":true,\"error\":\"\","
+                 "\"path\":\"/themes/ristretto/0-launch.mp4\",\"kind\":\"video\","
+                 "\"max_width\":3840,\"max_height\":2160}");
+        refresh_render_output_size();
+        CHECK(g_app.render_max_w == 3840 && g_app.render_max_h == 2160);
+        CHECK(g_app.job != NULL && video_job_last_w == 3840 && video_job_last_h == 2160);
         cancel_job();
     }
 

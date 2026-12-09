@@ -148,6 +148,34 @@ int main(void) {
         CHECK(yyjson_equals_str(yyjson_obj_get(audio, "codec_type"), "audio"));
         CHECK(yyjson_equals_str(yyjson_obj_get(audio, "codec_name"), "aac"));
         yyjson_doc_free(doc);
+
+        /* Attached cover art as stream 0 must not replace the real video stream. */
+        char cover[512], vid_cover[512];
+        snprintf(cover, sizeof(cover), "%s/cover.jpg", root);
+        snprintf(vid_cover, sizeof(vid_cover), "%s/with-cover.mp4", root);
+        char *gen_cover[] = {"ffmpeg", "-y", "-v", "error", "-nostdin", "-f", "lavfi", "-i",
+                             "color=c=red:size=160x120", "-frames:v", "1", cover, NULL};
+        CHECK(owe_spawn_capture("ffmpeg", gen_cover, log, sizeof(log), 15000) == 0);
+        char *mux_cover[] = {"ffmpeg", "-y", "-v", "error", "-nostdin",
+                             "-i", cover, "-i", vid_large,
+                             "-map", "0:v:0", "-map", "1:v:0",
+                             "-c", "copy", "-disposition:v:0", "attached_pic",
+                             vid_cover, NULL};
+        CHECK(owe_spawn_capture("ffmpeg", mux_cover, log, sizeof(log), 15000) == 0);
+        CHECK(owed_transcode_video(vid_cover, 18, 640, 360, cached_960, sizeof(cached_960)) ==
+              OWED_VIDEO_TRANSCODED);
+        char *probe_c[] = {"ffprobe", "-v", "error", "-show_entries",
+                           "stream=width,height,nb_frames", "-of", "json", cached_960, NULL};
+        CHECK(owe_spawn_capture("ffprobe", probe_c, log, sizeof(log), 5000) == 0);
+        doc = yyjson_read(log, strlen(log), 0);
+        CHECK(doc);
+        streams = yyjson_obj_get(yyjson_doc_get_root(doc), "streams");
+        CHECK(yyjson_arr_size(streams) == 1);
+        video = yyjson_arr_get(streams, 0);
+        CHECK(yyjson_get_int(yyjson_obj_get(video, "width")) == 640);
+        CHECK(yyjson_get_int(yyjson_obj_get(video, "height")) == 428);
+        CHECK(atoi(yyjson_get_str(yyjson_obj_get(video, "nb_frames"))) > 1);
+        yyjson_doc_free(doc);
         puts("Real video downscale passed");
     }
     {
