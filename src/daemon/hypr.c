@@ -29,6 +29,8 @@ struct owed_hypr {
     bool locked;
     bool animations_off;
     int monitor_count;
+    int max_output_w;
+    int max_output_h;
     char covered[1024];
 };
 
@@ -150,6 +152,7 @@ done:
 static void recompute(struct owed_hypr *h, bool check_drm) {
     bool fs = h->any_fullscreen, vis = h->any_window_visible, off = h->all_monitors_off;
     bool locked = h->locked;
+    int old_w = h->max_output_w, old_h = h->max_output_h;
     h->any_fullscreen = owe_outputs_covered_docs(h->clients_doc, h->monitors_doc, true);
     h->any_window_visible = owe_outputs_covered_docs(h->clients_doc, h->monitors_doc, false);
     owe_outputs_covered_list(h->clients_doc, h->monitors_doc, true, h->covered, sizeof(h->covered));
@@ -158,12 +161,26 @@ static void recompute(struct owed_hypr *h, bool check_drm) {
         yyjson_val *root = yyjson_doc_get_root(h->monitors_doc), *m;
         size_t i, n;
         int lit = 0;
+        int max_w = 0, max_h = 0;
         h->monitor_count = (int)yyjson_arr_size(root);
         yyjson_arr_foreach(root, i, n, m) {
             yyjson_val *dpms = yyjson_obj_get(m, "dpmsStatus");
             yyjson_val *blockers = yyjson_obj_get(m, "solitaryBlockedBy");
+            bool disabled = yyjson_get_bool(yyjson_obj_get(m, "disabled"));
             bool powered = !dpms || (yyjson_is_bool(dpms) ? yyjson_get_bool(dpms) : yyjson_get_int(dpms) != 0);
-            if (!yyjson_get_bool(yyjson_obj_get(m, "disabled")) && powered) lit++;
+            if (!disabled) {
+                int mw = (int)yyjson_get_int(yyjson_obj_get(m, "width"));
+                int mh = (int)yyjson_get_int(yyjson_obj_get(m, "height"));
+                int transform = (int)yyjson_get_int(yyjson_obj_get(m, "transform"));
+                if (transform & 1) {
+                    int tmp = mw;
+                    mw = mh;
+                    mh = tmp;
+                }
+                if (mw > max_w) max_w = mw;
+                if (mh > max_h) max_h = mh;
+                if (powered) lit++;
+            }
             /* A held ext-session-lock is one reason a monitor cannot go
              * solitary. Omarchy's lock never tells logind, so this is the
              * lock state OWE can see. */
@@ -177,12 +194,14 @@ static void recompute(struct owed_hypr *h, bool check_drm) {
                 }
             }
         }
+        h->max_output_w = max_w;
+        h->max_output_h = max_h;
         h->all_monitors_off = h->monitor_count > 0 && lit == 0;
     }
     if (check_drm) h->drm_off = owe_drm_all_off("/sys/class/drm");
     if (h->drm_off >= 0) h->all_monitors_off = h->drm_off != 0;
     if (fs != h->any_fullscreen || vis != h->any_window_visible || off != h->all_monitors_off ||
-        locked != h->locked)
+        locked != h->locked || old_w != h->max_output_w || old_h != h->max_output_h)
         owed_app_on_policy_changed();
 }
 
@@ -271,6 +290,7 @@ int owed_hypr_poll(struct owed_hypr *h) {
         char *event = h->event_buf + consumed;
         if (event_is(event, "configreloaded")) {
             need_animations = true;
+            need_monitors = true;
         } else if (event_is(event, "fullscreen") || event_is(event, "openwindow") ||
                    event_is(event, "closewindow") || event_is(event, "movewindow") ||
                    event_is(event, "movewindowv2") || event_is(event, "changefloatingmode") ||
@@ -304,4 +324,8 @@ bool owed_hypr_all_monitors_off(struct owed_hypr *h) { return h && h->all_monito
 bool owed_hypr_locked(struct owed_hypr *h) { return h && h->locked; }
 bool owed_hypr_animations_off(struct owed_hypr *h) { return h && h->animations_off; }
 int owed_hypr_monitor_count(struct owed_hypr *h) { return h ? h->monitor_count : 0; }
+void owed_hypr_max_output_size(struct owed_hypr *h, int *w, int *h_out) {
+    if (w) *w = h ? h->max_output_w : 0;
+    if (h_out) *h_out = h ? h->max_output_h : 0;
+}
 const char *owed_hypr_covered_names(struct owed_hypr *h) { return h ? h->covered : ""; }

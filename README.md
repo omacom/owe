@@ -224,14 +224,24 @@ Fullscreen and occupied desktop windows do not stop the lock feed.
 A lock screen can import `Owe.LockFeed` and display a `LockFeed` item;
 it should provide its own still fallback when the feed is inactive.
 
-## GIF handling
+## GIF and video caching
 
 Each `GIF` becomes cached muted `mp4` through one `ffmpeg` pass at first
 select. Later selects serve from `~/.cache/owe/gif/`. With
 `battery_poster = true`, battery mode shows a poster frame from the
 same cache.
 
-The GIF and poster cache keeps the newest 512 MiB by default. Set
+Video wallpapers larger than the largest active output (both width and height
+exceed the output bounds for cover crop) are downscaled once on a worker thread
+into the same cache as hardware-decoder-friendly `yuv420p` H.264 with zero
+B-frames, keeping the decoder's DPB surface pool small. Output resolution
+changes (such as plugging in a larger monitor) re-evaluate the original source
+against the new bounds. One-shot intros bypass transcoding so login startup
+never waits on `ffmpeg`. Set `video_downscale = false` in `[transcode]` to
+disable video downscaling, or set `video_max_width` / `video_max_height` to cap
+below the output size.
+
+The transcode and poster cache keeps the newest 512 MiB by default. Set
 `cache_max_mb` in `[transcode]` to change the budget. `0` disables
 eviction. The current conversion and its cached source are retained even when
 they exceed the budget; older unused entries are evicted first.
@@ -348,6 +358,10 @@ Unknown keys produce a warning.
 | `transcode` | `gif_crf` | `20` | 0 to 51 |
 | `transcode` | `max_width` | `2560` | 320 to 16384 |
 | `transcode` | `max_height` | `1440` | 200 to 16384 |
+| `transcode` | `video_downscale` | `true` | Boolean |
+| `transcode` | `video_crf` | `18` | 0 to 51 |
+| `transcode` | `video_max_width` | `0` | 0 (follow output), or 320 to 16384 |
+| `transcode` | `video_max_height` | `0` | 0 (follow output), or 200 to 16384 |
 | `transcode` | `cache_max_mb` | `512` | 0 to 65536 MiB |
 | `render` | `fade_ms` | `250` | 0 to 2000 milliseconds |
 

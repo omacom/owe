@@ -11,6 +11,10 @@ typedef struct owe_config {
     int gif_crf;
     int transcode_max_width;
     int transcode_max_height;
+    bool video_downscale;
+    int video_crf;
+    int video_max_width;
+    int video_max_height;
     int cache_max_mb;
     int fade_ms;
     char blocklist[16][64];
