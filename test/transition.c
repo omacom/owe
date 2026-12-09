@@ -743,6 +743,57 @@ int main(void) {
                owe_mpv_time_pos(app.mpv) >= 0.0 && owe_mpv_time_pos(app.mpv) < 0.6,
                "chained handoff updates renderer state and folds loop position into one copy");
 
+        /* Seek to the last copy of playlist item 0 and verify it advances to
+         * playlist item 1 (the pure-loop EDL) without replaying the intro, then
+         * seek to the end of item 1 and verify loop-file=inf repeats the loop
+         * with time_pos folded into one copy. */
+        {
+            char pos_arg[64];
+            double tail0 = app.mpv->intro_length + app.mpv->copy_length * (app.mpv->repeats - 1) + 0.1;
+            snprintf(pos_arg, sizeof(pos_arg), "%.3f", tail0);
+            const char *seek0[] = {"seek", pos_arg, "absolute", NULL};
+            CHECK(mpv_command(app.mpv->handle, seek0) >= 0);
+            bool reached_item1 = false;
+            bool replayed_intro = false;
+            int64_t wrap_deadline = now_ms() + 8000;
+            while (now_ms() < wrap_deadline) {
+                tick();
+                unsigned char r = samples[0][0], g = samples[0][1], b = samples[0][2];
+                if (r > 150 && g < 100 && b < 100) replayed_intro = true;
+                if (app.mpv->playlist_pos == 1 && owe_mpv_ready(app.mpv) &&
+                    app.mpv->intro_length == 0.0) {
+                    reached_item1 = true;
+                    break;
+                }
+            }
+            verify(reached_item1 && !replayed_intro && !app.intro && !owe_mpv_eof(app.mpv) &&
+                   strcmp(app.current_path, loop_clip) == 0 &&
+                   owe_mpv_time_pos(app.mpv) >= 0.0 && owe_mpv_time_pos(app.mpv) < 0.6,
+                   "chained playback advances to the pure-loop playlist item without replaying the intro");
+
+            double tail1 = app.mpv->copy_length * (app.mpv->repeats - 1) + 0.1;
+            snprintf(pos_arg, sizeof(pos_arg), "%.3f", tail1);
+            const char *seek1[] = {"seek", pos_arg, "absolute", NULL};
+            CHECK(mpv_command(app.mpv->handle, seek1) >= 0);
+            bool wrapped_item1 = false;
+            int64_t repeat_deadline = now_ms() + 8000;
+            while (now_ms() < repeat_deadline) {
+                tick();
+                unsigned char r = samples[0][0], g = samples[0][1], b = samples[0][2];
+                if (r > 150 && g < 100 && b < 100) replayed_intro = true;
+                double raw = -1.0;
+                if (mpv_get_property(app.mpv->handle, "time-pos", MPV_FORMAT_DOUBLE, &raw) >= 0 &&
+                    raw >= 0.0 && raw < app.mpv->copy_length * 2.0) {
+                    wrapped_item1 = true;
+                    break;
+                }
+            }
+            verify(wrapped_item1 && !replayed_intro && !owe_mpv_eof(app.mpv) &&
+                   owe_mpv_ready(app.mpv) && app.mpv->playlist_pos == 1 &&
+                   owe_mpv_time_pos(app.mpv) >= 0.0 && owe_mpv_time_pos(app.mpv) < 0.6,
+                   "the pure-loop playlist item repeats indefinitely without replaying the intro");
+        }
+
         /* A prepared login intro with a chained loop stays paused offscreen,
          * then plays straight through into the loop on intro-start. */
         command("{\"cmd\":\"park\"}");
