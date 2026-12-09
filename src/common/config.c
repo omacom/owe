@@ -19,6 +19,10 @@ void owe_config_defaults(owe_config_t *cfg) {
     cfg->gif_crf = 20;
     cfg->transcode_max_width = 2560;
     cfg->transcode_max_height = 1440;
+    cfg->video_downscale = true;
+    cfg->video_crf = 18;
+    cfg->video_max_width = 0;
+    cfg->video_max_height = 0;
     cfg->cache_max_mb = 512;
     cfg->fade_ms = 250;
 }
@@ -138,6 +142,18 @@ static bool apply_value(owe_config_t *cfg, const char *section, const char *key,
         if (strcmp(key, "max_height") == 0) {
             return parse_int(value, &cfg->transcode_max_height);
         }
+        if (strcmp(key, "video_downscale") == 0) {
+            return parse_bool(value, &cfg->video_downscale);
+        }
+        if (strcmp(key, "video_crf") == 0) {
+            return parse_int(value, &cfg->video_crf);
+        }
+        if (strcmp(key, "video_max_width") == 0) {
+            return parse_int(value, &cfg->video_max_width);
+        }
+        if (strcmp(key, "video_max_height") == 0) {
+            return parse_int(value, &cfg->video_max_height);
+        }
         if (strcmp(key, "cache_max_mb") == 0) {
             return parse_int(value, &cfg->cache_max_mb);
         }
@@ -250,6 +266,22 @@ int owe_config_load(owe_config_t *cfg, const char *path) {
     if (cfg->gif_crf > 51) cfg->gif_crf = 51;
     if (cfg->transcode_max_width > 16384) cfg->transcode_max_width = 16384;
     if (cfg->transcode_max_height > 16384) cfg->transcode_max_height = 16384;
+    if (cfg->video_crf < 0) cfg->video_crf = 0;
+    if (cfg->video_crf > 51) cfg->video_crf = 51;
+    if (cfg->video_max_width <= 0) {
+        cfg->video_max_width = 0;
+    } else if (cfg->video_max_width < 320) {
+        cfg->video_max_width = 320;
+    } else if (cfg->video_max_width > 16384) {
+        cfg->video_max_width = 16384;
+    }
+    if (cfg->video_max_height <= 0) {
+        cfg->video_max_height = 0;
+    } else if (cfg->video_max_height < 200) {
+        cfg->video_max_height = 200;
+    } else if (cfg->video_max_height > 16384) {
+        cfg->video_max_height = 16384;
+    }
     if (cfg->cache_max_mb < 0) cfg->cache_max_mb = 0;
     if (cfg->cache_max_mb > 65536) cfg->cache_max_mb = 65536;
     *destination = *cfg;

@@ -548,6 +548,86 @@ def main():
                       "the daemon reloads the video on the slow renderer", json.dumps(restarted))
                 check("socket never appeared" not in (root / "daemon.log").read_text(),
                       "the daemon does not stop the slow renderer")
+
+                # Video downscaling end-to-end: oversized real video is downscaled
+                # once into the cache under the configured cap, and increasing the
+                # cap re-evaluates the original source and swaps back to it.
+                big_mp4 = root / "big-loop.mp4"
+                subprocess.run(
+                    ["ffmpeg", "-y", "-v", "error", "-nostdin", "-f", "lavfi", "-i",
+                     "testsrc2=size=1280x960:rate=24:duration=1", "-c:v", "libx264",
+                     "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-threads", "1",
+                     str(big_mp4)],
+                    check=True, timeout=15,
+                )
+                cfg_dir = root / "owe"
+                cfg_dir.mkdir(parents=True, exist_ok=True)
+                cfg_path = cfg_dir / "config.toml"
+                cfg_path.write_text("[transcode]\nvideo_downscale = true\nvideo_crf = 18\n"
+                                    "video_max_width = 640\nvideo_max_height = 360\n")
+                check(call(daemon_socket, "reload-config")["status"] == "ok",
+                      "daemon reloads video downscale config")
+                cfg = call(daemon_socket, "config")
+                check(cfg.get("video_downscale") is True and cfg.get("video_crf") == 18 and
+                      cfg.get("video_max_width") == 640 and cfg.get("video_max_height") == 360,
+                      "config IPC exposes video downscale settings", json.dumps(cfg))
+                check(call(daemon_socket, "set", path=str(big_mp4))["status"] == "ok",
+                      "daemon accepts oversized video")
+                deadline = time.monotonic() + 15
+                cached_loaded = ""
+                while time.monotonic() < deadline:
+                    st = call(daemon_socket, "status")
+                    lp = st.get("loaded_path", "")
+                    if st.get("media_ready") and "/owe/gif/video-" in lp and lp.endswith(".mp4"):
+                        cached_loaded = lp
+                        break
+                    time.sleep(0.1)
+                check(bool(cached_loaded), "daemon downscaled oversized video into cache",
+                      json.dumps(call(daemon_socket, "status")))
+                check(call(daemon_socket, "status")["source_path"] == str(big_mp4),
+                      "daemon keeps original video as source_path")
+                probe = json.loads(subprocess.check_output(
+                    ["ffprobe", "-v", "error", "-show_entries",
+                     "stream=codec_name,pix_fmt,width,height,has_b_frames",
+                     "-of", "json", cached_loaded], text=True, timeout=5))
+                s0 = probe["streams"][0]
+                check(s0["codec_name"] == "h264" and s0["pix_fmt"] == "yuv420p" and
+                      s0["width"] == 640 and s0["height"] == 480 and s0["has_b_frames"] == 0,
+                      "cached video has cover-cropped even H.264 0-B-frame dimensions",
+                      json.dumps(s0))
+
+                # Raising the cap past the source resolution swaps back to the original.
+                cfg_path.write_text("[transcode]\nvideo_downscale = true\nvideo_crf = 18\n"
+                                    "video_max_width = 1920\nvideo_max_height = 1080\n")
+                check(call(daemon_socket, "reload-config")["status"] == "ok",
+                      "daemon reloads larger video cap")
+                deadline = time.monotonic() + 10
+                swapped_orig = False
+                while time.monotonic() < deadline:
+                    st = call(daemon_socket, "status")
+                    if st.get("media_ready") and st.get("loaded_path") == str(big_mp4):
+                        swapped_orig = True
+                        break
+                    time.sleep(0.1)
+                check(swapped_orig, "raising output cap re-evaluates and loads original video",
+                      json.dumps(call(daemon_socket, "status")))
+
+                # Lowering back to 640x360 hits the existing cache entry cleanly.
+                cfg_path.write_text("[transcode]\nvideo_downscale = true\nvideo_crf = 18\n"
+                                    "video_max_width = 640\nvideo_max_height = 360\n")
+                check(call(daemon_socket, "reload-config")["status"] == "ok",
+                      "daemon reloads smaller video cap")
+                deadline = time.monotonic() + 10
+                swapped_cache = False
+                while time.monotonic() < deadline:
+                    st = call(daemon_socket, "status")
+                    if st.get("media_ready") and st.get("loaded_path") == cached_loaded:
+                        swapped_cache = True
+                        break
+                    time.sleep(0.1)
+                check(swapped_cache, "lowering output cap hits existing downscaled cache",
+                      json.dumps(call(daemon_socket, "status")))
+                print("daemon video downscale and cap reload checks passed")
             finally:
                 daemon.send_signal(signal.SIGTERM)
                 try:

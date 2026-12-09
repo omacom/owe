@@ -5,7 +5,7 @@
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #x); exit(1); } } while (0)
 
 struct owed_power { bool locked; bool sleeping; bool battery; int fd; int64_t retry_at; };
-struct owed_hypr { bool locked; bool off; bool fullscreen; int event_fd; int monitor_refreshes; };
+struct owed_hypr { bool locked; bool off; bool fullscreen; int event_fd; int monitor_refreshes; int max_w; int max_h; };
 struct owed_supervisor { int starts; int stops; bool feeding; bool paused; bool fail_start; bool fail_load; int loads; bool down; bool last_hold; bool late_ready; };
 static char covered_names[1024];
 static int skip_sends;
@@ -44,6 +44,10 @@ bool owed_hypr_any_fullscreen(struct owed_hypr *h) { return h && h->fullscreen; 
 bool owed_hypr_any_window_visible(struct owed_hypr *h) { (void)h; return false; }
 bool owed_hypr_animations_off(struct owed_hypr *h) { (void)h; return false; }
 int owed_hypr_event_fd(struct owed_hypr *h) { return h ? h->event_fd : -1; }
+void owed_hypr_max_output_size(struct owed_hypr *h, int *w, int *h_out) {
+    if (w) *w = h ? h->max_w : 0;
+    if (h_out) *h_out = h ? h->max_h : 0;
+}
 void owed_hypr_refresh_monitors(struct owed_hypr *h) { if (h) h->monitor_refreshes++; }
 int owed_render_is_alive(struct owed_supervisor *s) { return s != NULL && !s->down; }
 int owed_supervisor_feed_start(struct owed_supervisor *s) {
@@ -96,10 +100,27 @@ int owed_shell_plugin_set(bool enabled) {
     return shell_plugin_fail ? -1 : 0;
 }
 
+static char video_cache_ready_path[512];
+static bool video_cache_ready;
+static int video_job_starts;
+static int video_job_frees;
+static int video_job_last_w;
+static int video_job_last_h;
+static int video_job_result_ok;
+static bool video_job_result_passthrough;
+static char video_job_result_out[4096];
+static bool video_job_spawn_ok;
+
 int owed_transcode_gif_path(const char *gif_path, int fps, int crf, int max_w, int max_h,
                             char *out_mp4, unsigned long out_len) {
     (void)gif_path; (void)fps; (void)crf; (void)max_w; (void)max_h; (void)out_mp4; (void)out_len;
     return -1;
+}
+int owed_transcode_video_path(const char *video_path, int crf, int max_w, int max_h,
+                              char *out_mp4, unsigned long out_len) {
+    (void)video_path;
+    snprintf(out_mp4, out_len, "/cache/video-%d-%dx%d.mp4", crf, max_w, max_h);
+    return 0;
 }
 static bool poster_path_ok;
 int owed_transcode_poster_path(const char *video_path, char *out_png, unsigned long out_len) {
@@ -107,17 +128,36 @@ int owed_transcode_poster_path(const char *video_path, char *out_png, unsigned l
     snprintf(out_png, out_len, "/poster.png");
     return poster_path_ok ? 0 : -1;
 }
-bool owed_transcode_file_ready(const char *path) { (void)path; return false; }
+bool owed_transcode_file_ready(const char *path) {
+    return video_cache_ready && path && strcmp(path, video_cache_ready_path) == 0;
+}
 owed_async_job_t *owed_async_gif(const char *gif_path, int fps, int crf, int max_w, int max_h) {
     (void)gif_path; (void)fps; (void)crf; (void)max_w; (void)max_h;
     return NULL;
 }
+owed_async_job_t *owed_async_video(const char *video_path, int crf, int max_w, int max_h) {
+    (void)video_path; (void)crf;
+    video_job_starts++;
+    video_job_last_w = max_w;
+    video_job_last_h = max_h;
+    return video_job_spawn_ok ? (owed_async_job_t *)(uintptr_t)2 : NULL;
+}
 owed_async_job_t *owed_async_poster(const char *video_path) { (void)video_path; return NULL; }
 const char *owed_async_job_input(owed_async_job_t *job) { (void)job; return g_app.source_path; }
 int owed_async_job_finish(owed_async_job_t *job, struct owed_async_result *result) {
-    (void)job; result->ok = 0; return 0;
+    memset(result, 0, sizeof(*result));
+    if (job == (owed_async_job_t *)(uintptr_t)2) {
+        result->ok = video_job_result_ok;
+        result->passthrough = video_job_result_passthrough;
+        snprintf(result->out, sizeof(result->out), "%s", video_job_result_out);
+        return 0;
+    }
+    result->ok = 0;
+    return 0;
 }
-void owed_async_job_free(owed_async_job_t *job) { (void)job; }
+void owed_async_job_free(owed_async_job_t *job) {
+    if (job == (owed_async_job_t *)(uintptr_t)2) video_job_frees++;
+}
 
 static void apply(void) {
     owed_policy_recompute(g_app.policy);
@@ -405,7 +445,7 @@ int main(void) {
         CHECK(!renderer.paused);
     }
     power.battery = true;
-    g_app.job_is_poster = true;
+    g_app.job_kind = OWE_JOB_POSTER;
     g_app.job = (owed_async_job_t *)(uintptr_t)1;
     owed_app_on_job_done();
     CHECK(!g_app.job && !*g_app.fail_path && *g_app.poster_fail_path);
@@ -1106,6 +1146,168 @@ int main(void) {
         CHECK(daemon_poll_timeout_ms(now, 0, false, false) == 5);
         g_app.intro_active = 0;
         g_app.intro_phase = OWE_INTRO_IDLE;
+    }
+
+    /* Video downscaling policy, hotplug re-evaluation, cancellation, and fallbacks. */
+    {
+        owe_config_defaults(&g_app.config);
+        g_app.engine = OWE_ENGINE_SHELL;
+        g_app.shell_enabled = 1;
+        g_app.handoff_pending = false;
+        g_app.loaded_path[0] = '\0';
+        g_app.loaded_kind[0] = '\0';
+        g_app.fail_path[0] = '\0';
+        g_app.poster_fail_path[0] = '\0';
+        g_app.render_max_w = 0;
+        g_app.render_max_h = 0;
+        clear_video_checked();
+        cancel_job();
+        power.battery = false;
+        power.locked = false;
+        power.sleeping = false;
+        hypr.locked = false;
+        hypr.off = false;
+        hypr.fullscreen = false;
+        hypr.max_w = 1920;
+        hypr.max_h = 1080;
+        renderer.down = true;
+        renderer.fail_start = false;
+        renderer.fail_load = false;
+        shell_plugin_fail = false;
+        video_cache_ready = false;
+        video_cache_ready_path[0] = '\0';
+        video_job_starts = 0;
+        video_job_frees = 0;
+        video_job_spawn_ok = true;
+
+        /* Cold cache while shell owns the still: starts async video job without
+         * spawning the renderer yet. */
+        int starts_before = renderer.starts;
+        set_source("/themes/ristretto/0-launch.mp4", OWE_KIND_VIDEO);
+        CHECK(g_app.job != NULL && g_app.job_kind == OWE_JOB_VIDEO);
+        CHECK(video_job_starts == 1 && video_job_last_w == 1920 && video_job_last_h == 1080);
+        CHECK(renderer.starts == starts_before && g_app.engine == OWE_ENGINE_SHELL);
+
+        /* Output hotplug mid-transcode cancels the obsolete job and starts one
+         * for the new resolution. */
+        hypr.max_w = 2560;
+        hypr.max_h = 1600;
+        owed_app_on_policy_changed();
+        CHECK(video_job_frees == 1 && video_job_starts == 2);
+        CHECK(video_job_last_w == 2560 && video_job_last_h == 1600);
+
+        /* When the worker finishes with a cached file, the renderer starts and
+         * loads the cached downscaled copy (not the raw 4K source). */
+        snprintf(video_cache_ready_path, sizeof(video_cache_ready_path), "/cache/video-18-2560x1600.mp4");
+        snprintf(video_job_result_out, sizeof(video_job_result_out), "%s", video_cache_ready_path);
+        video_cache_ready = true;
+        video_job_result_ok = 1;
+        video_job_result_passthrough = false;
+        owed_app_on_job_done();
+        CHECK(g_app.job == NULL && renderer.starts == starts_before + 1);
+        CHECK(strcmp(g_app.loaded_path, "/cache/video-18-2560x1600.mp4") == 0);
+        g_app.engine = OWE_ENGINE_RENDERER;
+        g_app.shell_enabled = 0;
+        g_app.handoff_pending = false;
+
+        /* Plugging in a 4K monitor re-evaluates the original source while the
+         * cached copy stays playing, and passthrough swaps back to the original. */
+        hypr.max_w = 3840;
+        hypr.max_h = 2160;
+        owed_app_on_policy_changed();
+        CHECK(g_app.job != NULL && g_app.job_kind == OWE_JOB_VIDEO);
+        CHECK(video_job_last_w == 3840 && video_job_last_h == 2160);
+        CHECK(strcmp(g_app.loaded_path, "/cache/video-18-2560x1600.mp4") == 0);
+        video_job_result_ok = 1;
+        video_job_result_passthrough = true;
+        snprintf(video_job_result_out, sizeof(video_job_result_out), "%s", g_app.source_path);
+        owed_app_on_job_done();
+        CHECK(g_app.job == NULL);
+        CHECK(strcmp(g_app.loaded_path, "/themes/ristretto/0-launch.mp4") == 0);
+
+        /* Unplugging back to 2560x1600 hits the existing cache immediately
+         * without starting a new worker job. */
+        int jobs_before_hit = video_job_starts;
+        hypr.max_w = 2560;
+        hypr.max_h = 1600;
+        owed_app_on_policy_changed();
+        CHECK(g_app.job == NULL && video_job_starts == jobs_before_hit);
+        CHECK(strcmp(g_app.loaded_path, "/cache/video-18-2560x1600.mp4") == 0);
+
+        /* Failed video downscale does not poison fail_path; falls back to the
+         * original source and does not retry-loop. */
+        video_cache_ready = false;
+        hypr.max_w = 1920;
+        hypr.max_h = 1080;
+        int jobs_before_fail = video_job_starts;
+        owed_app_on_policy_changed();
+        CHECK(g_app.job != NULL && video_job_starts == jobs_before_fail + 1);
+        video_job_result_ok = 0;
+        video_job_result_passthrough = false;
+        owed_app_on_job_done();
+        CHECK(g_app.job == NULL && !*g_app.fail_path);
+        CHECK(strcmp(g_app.loaded_path, "/themes/ristretto/0-launch.mp4") == 0);
+        owed_app_apply_policy();
+        CHECK(video_job_starts == jobs_before_fail + 1);
+
+        /* Config video_max_width/height narrows the effective cap below output size. */
+        g_app.config.video_max_width = 1280;
+        g_app.config.video_max_height = 720;
+        owed_app_on_config_reloaded();
+        CHECK(g_app.job != NULL && video_job_last_w == 1280 && video_job_last_h == 720);
+
+        /* Wallpaper change mid-transcode cancels the running video job. */
+        int frees_before = video_job_frees;
+        set_source("/other/still.png", OWE_KIND_STILL);
+        CHECK(g_app.job == NULL && video_job_frees == frees_before + 1);
+
+        /* video_downscale = false bypasses video jobs completely. */
+        g_app.config.video_downscale = false;
+        int jobs_disabled = video_job_starts;
+        set_source("/themes/ristretto/0-launch.mp4", OWE_KIND_VIDEO);
+        CHECK(g_app.job == NULL && video_job_starts == jobs_disabled);
+        CHECK(strcmp(g_app.loaded_path, "/themes/ristretto/0-launch.mp4") == 0);
+
+        /* Renderer status max_width/max_height fallback when Hyprland is absent,
+         * including steady-state refresh on monitor hotplug and pause/resume
+         * while a downscale job is in flight. */
+        g_app.config.video_downscale = true;
+        g_app.config.video_max_width = 0;
+        g_app.config.video_max_height = 0;
+        hypr.max_w = 0;
+        hypr.max_h = 0;
+        g_app.render_max_w = 0;
+        g_app.render_max_h = 0;
+        set_source("/themes/ristretto/0-launch.mp4", OWE_KIND_VIDEO);
+        CHECK(g_app.job == NULL && g_app.media_pending);
+        snprintf(supervisor_reply, sizeof(supervisor_reply),
+                 "{\"status\":\"ok\",\"ready\":true,\"error\":\"\","
+                 "\"path\":\"/themes/ristretto/0-launch.mp4\",\"kind\":\"video\","
+                 "\"max_width\":1920,\"max_height\":1080}");
+        check_media_ready();
+        CHECK(g_app.render_max_w == 1920 && g_app.render_max_h == 1080 && !g_app.media_pending);
+        owed_app_apply_policy();
+        CHECK(g_app.job != NULL && video_job_last_w == 1920 && video_job_last_h == 1080);
+
+        /* Both pause and resume must reach the renderer while a job runs. */
+        owed_policy_set_manual_pause(g_app.policy, true);
+        owed_app_on_policy_changed();
+        CHECK(renderer.paused);
+        owed_policy_set_manual_pause(g_app.policy, false);
+        owed_app_on_policy_changed();
+        CHECK(!renderer.paused);
+        cancel_job();
+
+        /* Periodic render output refresh outside Hyprland catches monitor growth
+         * after media_pending is false and re-evaluates against the larger size. */
+        snprintf(supervisor_reply, sizeof(supervisor_reply),
+                 "{\"status\":\"ok\",\"ready\":true,\"error\":\"\","
+                 "\"path\":\"/themes/ristretto/0-launch.mp4\",\"kind\":\"video\","
+                 "\"max_width\":3840,\"max_height\":2160}");
+        refresh_render_output_size();
+        CHECK(g_app.render_max_w == 3840 && g_app.render_max_h == 2160);
+        CHECK(g_app.job != NULL && video_job_last_w == 3840 && video_job_last_h == 2160);
+        cancel_job();
     }
 
     owed_policy_free(g_app.policy);

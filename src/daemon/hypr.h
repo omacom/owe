@@ -16,6 +16,7 @@ bool owed_hypr_all_monitors_off(struct owed_hypr *h);
 bool owed_hypr_locked(struct owed_hypr *h);
 bool owed_hypr_animations_off(struct owed_hypr *h);
 int owed_hypr_monitor_count(struct owed_hypr *h);
+void owed_hypr_max_output_size(struct owed_hypr *h, int *w, int *h_out);
 const char *owed_hypr_covered_names(struct owed_hypr *h);
 void owed_hypr_refresh(struct owed_hypr *h);
 void owed_hypr_refresh_clients(struct owed_hypr *h);

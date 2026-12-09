@@ -76,6 +76,10 @@ static void test_config_defaults(void) {
     CHECK(strcmp(cfg.battery_mode, "play") == 0, "default battery mode");
     CHECK(cfg.gif_fps == 20, "default gif fps");
     CHECK(cfg.gif_crf == 20, "default gif crf");
+    CHECK(cfg.video_downscale, "default video downscale enabled");
+    CHECK(cfg.video_crf == 18, "default video crf");
+    CHECK(cfg.video_max_width == 0, "default video max width follows output");
+    CHECK(cfg.video_max_height == 0, "default video max height follows output");
     CHECK(cfg.cache_max_mb == 512, "default cache budget");
     CHECK(cfg.fade_ms == 250, "default fade");
 }
@@ -110,6 +114,8 @@ static void test_config_load(void) {
     fprintf(f, "# comment\n[pause]\nfullscreen = false\noccupied_workspace = no\n"
                "battery_poster = false\nbattery_mode = \"pause\"\n"
                "blocklist = [obs, steam]\n[transcode]\ngif_fps = 15\ngif_crf = 23\n"
+               "video_downscale = false\nvideo_crf = 21\n"
+               "video_max_width = 1920\nvideo_max_height = 1080\n"
                "[render]\nfade_ms = 100\n");
     fclose(f);
     owe_config_defaults(&cfg);
@@ -120,10 +126,33 @@ static void test_config_load(void) {
     CHECK(strcmp(cfg.battery_mode, "pause") == 0, "parse battery mode");
     CHECK(cfg.gif_fps == 15, "parse gif fps");
     CHECK(cfg.gif_crf == 23, "parse gif crf");
+    CHECK(!cfg.video_downscale, "parse video downscale false");
+    CHECK(cfg.video_crf == 21, "parse video crf");
+    CHECK(cfg.video_max_width == 1920, "parse video max width");
+    CHECK(cfg.video_max_height == 1080, "parse video max height");
     CHECK(cfg.fade_ms == 100, "parse fade");
     CHECK(cfg.blocklist_count == 2, "parse blocklist count");
     CHECK(strcmp(cfg.blocklist[0], "obs") == 0, "parse blocklist 0");
     CHECK(strcmp(cfg.blocklist[1], "steam") == 0, "parse blocklist 1");
+    /* Clamping: negative/zero follows output, small positive clamps to min, huge clamps to max. */
+    f = fopen(path, "w");
+    CHECK(f != NULL, "reopen config");
+    fprintf(f, "[transcode]\nvideo_crf = 99\nvideo_max_width = 100\nvideo_max_height = -5\n");
+    fclose(f);
+    owe_config_defaults(&cfg);
+    CHECK(owe_config_load(&cfg, path) == 0, "config clamp load");
+    CHECK(cfg.video_crf == 51, "clamp video crf high");
+    CHECK(cfg.video_max_width == 320, "clamp video max width min");
+    CHECK(cfg.video_max_height == 0, "clamp video max height negative to 0");
+    f = fopen(path, "w");
+    CHECK(f != NULL, "reopen config 2");
+    fprintf(f, "[transcode]\nvideo_crf = -3\nvideo_max_width = 99999\nvideo_max_height = 50\n");
+    fclose(f);
+    owe_config_defaults(&cfg);
+    CHECK(owe_config_load(&cfg, path) == 0, "config clamp load 2");
+    CHECK(cfg.video_crf == 0, "clamp video crf low");
+    CHECK(cfg.video_max_width == 16384, "clamp video max width max");
+    CHECK(cfg.video_max_height == 200, "clamp video max height min");
     unlink(path);
 }
 
