@@ -417,6 +417,7 @@ static int run_poster(const owed_async_job_t *job, char *out, unsigned long out_
 }
 
 struct video_probe {
+    int stream_index;
     int width;
     int height;
     bool has_audio;
@@ -429,7 +430,7 @@ static int probe_video(const char *path, struct video_probe *info, const atomic_
         "ffprobe",
         "-v", "error",
         "-show_entries",
-        "stream=codec_type,width,height,sample_aspect_ratio"
+        "stream=index,codec_type,width,height,sample_aspect_ratio,duration"
         ":stream_disposition=attached_pic"
         ":stream_tags=rotate"
         ":stream_side_data=rotation"
@@ -439,6 +440,7 @@ static int probe_video(const char *path, struct video_probe *info, const atomic_
         NULL,
     };
     memset(info, 0, sizeof(*info));
+    info->stream_index = -1;
     if (owe_spawn_capture_cancel("ffprobe", argv, log, sizeof(log), 15000, cancel) != 0) {
         OWE_WARN("ffprobe failed for %s: %s", path, log);
         return -1;
@@ -450,6 +452,7 @@ static int probe_video(const char *path, struct video_probe *info, const atomic_
     yyjson_val *root = yyjson_doc_get_root(doc);
     yyjson_val *streams = yyjson_obj_get(root, "streams");
     bool found_video = false;
+    double stream_duration = 0.0;
     if (yyjson_is_arr(streams)) {
         size_t i, n;
         yyjson_val *s;
@@ -470,6 +473,16 @@ static int probe_video(const char *path, struct video_probe *info, const atomic_
             int h = (int)yyjson_get_int(yyjson_obj_get(s, "height"));
             if (w <= 0 || h <= 0) {
                 continue;
+            }
+            yyjson_val *idx = yyjson_obj_get(s, "index");
+            if (yyjson_is_int(idx) && yyjson_get_sint(idx) >= 0) {
+                info->stream_index = (int)yyjson_get_sint(idx);
+            }
+            yyjson_val *sdur = yyjson_obj_get(s, "duration");
+            if (yyjson_is_str(sdur)) {
+                stream_duration = strtod(yyjson_get_str(sdur), NULL);
+            } else if (yyjson_is_num(sdur)) {
+                stream_duration = yyjson_get_num(sdur);
             }
             yyjson_val *sar = yyjson_obj_get(s, "sample_aspect_ratio");
             if (yyjson_is_str(sar)) {
@@ -516,6 +529,9 @@ static int probe_video(const char *path, struct video_probe *info, const atomic_
     } else if (yyjson_is_num(dur)) {
         info->duration = yyjson_get_num(dur);
     }
+    if (!(info->duration > 0.0) && stream_duration > 0.0) {
+        info->duration = stream_duration;
+    }
     yyjson_doc_free(doc);
     return found_video ? 0 : -1;
 }
@@ -523,6 +539,7 @@ static int probe_video(const char *path, struct video_probe *info, const atomic_
 static int run_video(const owed_async_job_t *job, char *out, unsigned long out_len) {
     char cached[PATH_MAX];
     char tmp[PATH_MAX + 32];
+    char map_v[32];
     char vf[128];
     char crf_s[16];
     char threads_s[16];
@@ -546,8 +563,10 @@ static int run_video(const owed_async_job_t *job, char *out, unsigned long out_l
     if (atomic_load(&job->cancel)) {
         return OWED_VIDEO_ERROR;
     }
-    if (probe.duration > VIDEO_MAX_DURATION_SEC) {
-        OWE_INFO("video %s is %.0fs (> %.0fs), keeping original",
+    /* Require a known positive duration within the budget so unbounded or
+     * unknown-length streams never tie up the worker until timeout. */
+    if (!(probe.duration > 0.0 && probe.duration <= VIDEO_MAX_DURATION_SEC)) {
+        OWE_INFO("video %s has duration %.1fs (outside 0..%.0fs), keeping original",
                  job->input, probe.duration, VIDEO_MAX_DURATION_SEC);
         snprintf(out, out_len, "%s", job->input);
         return OWED_VIDEO_PASSTHROUGH;
@@ -563,6 +582,11 @@ static int run_video(const owed_async_job_t *job, char *out, unsigned long out_l
         int threads = cores > 4 ? 4 : (int)(cores > 1 ? cores : 1);
         snprintf(threads_s, sizeof(threads_s), "%d", threads);
     }
+    if (probe.stream_index >= 0) {
+        snprintf(map_v, sizeof(map_v), "0:%d", probe.stream_index);
+    } else {
+        snprintf(map_v, sizeof(map_v), "0:V:0");
+    }
     snprintf(vf, sizeof(vf), "scale=%d:%d:flags=lanczos,setsar=1,format=yuv420p", dst_w, dst_h);
     argv[ai++] = "ffmpeg";
     argv[ai++] = "-y";
@@ -572,7 +596,7 @@ static int run_video(const owed_async_job_t *job, char *out, unsigned long out_l
     argv[ai++] = "-i";
     argv[ai++] = (char *)job->input;
     argv[ai++] = "-map";
-    argv[ai++] = "0:v:0";
+    argv[ai++] = map_v;
     if (probe.has_audio) {
         argv[ai++] = "-map";
         argv[ai++] = "0:a:0";

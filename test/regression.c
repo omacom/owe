@@ -387,10 +387,18 @@ static void test_video_downscale(void) {
         "#!/bin/sh\n"
         "if [ \"$OWE_TEST_FFPROBE_MODE\" = fail ]; then exit 1; fi\n"
         "if [ \"$OWE_TEST_FFPROBE_MODE\" = small ]; then\n"
-        "  printf '{\"streams\":[{\"codec_type\":\"video\",\"width\":1280,\"height\":720}],\"format\":{\"duration\":\"10.0\"}}\\n'\n"
+        "  printf '{\"streams\":[{\"index\":0,\"codec_type\":\"video\",\"width\":1280,\"height\":720}],\"format\":{\"duration\":\"10.0\"}}\\n'\n"
         "  exit 0\n"
         "fi\n"
-        "printf '{\"streams\":[{\"codec_type\":\"video\",\"width\":3840,\"height\":2560}],\"format\":{\"duration\":\"14.0\"}}\\n'\n");
+        "if [ \"$OWE_TEST_FFPROBE_MODE\" = unknown_dur ]; then\n"
+        "  printf '{\"streams\":[{\"index\":0,\"codec_type\":\"video\",\"width\":3840,\"height\":2560}],\"format\":{}}\\n'\n"
+        "  exit 0\n"
+        "fi\n"
+        "if [ \"$OWE_TEST_FFPROBE_MODE\" = long_dur ]; then\n"
+        "  printf '{\"streams\":[{\"index\":0,\"codec_type\":\"video\",\"width\":3840,\"height\":2560}],\"format\":{\"duration\":\"600.0\"}}\\n'\n"
+        "  exit 0\n"
+        "fi\n"
+        "printf '{\"streams\":[{\"index\":0,\"codec_type\":\"video\",\"width\":3840,\"height\":2560}],\"format\":{\"duration\":\"14.0\"}}\\n'\n");
     CHECK(chmod(probe_bin, 0755) == 0);
 
     /* Cancel mid-transcode leaves no target and no .part- file. */
@@ -440,6 +448,20 @@ static void test_video_downscale(void) {
     CHECK(owed_async_job_finish(job, &result) == 0 && result.ok && result.passthrough);
     CHECK(strcmp(result.out, input) == 0);
     owed_async_job_free(job);
+
+    /* Unknown or over-limit duration skips transcoding and returns passthrough. */
+    const char *skip_modes[] = {"unknown_dur", "long_dur"};
+    for (size_t i = 0; i < 2; i++) {
+        CHECK(setenv("OWE_TEST_FFPROBE_MODE", skip_modes[i], 1) == 0);
+        CHECK(setenv("OWE_TEST_FFMPEG_MODE", "fail", 1) == 0);
+        job = owed_async_video(input, 18, 1920, 1080);
+        CHECK(job);
+        pfd = (struct pollfd){.fd = owed_async_job_fd(job), .events = POLLIN};
+        CHECK(poll(&pfd, 1, 5000) == 1);
+        CHECK(owed_async_job_finish(job, &result) == 0 && result.ok && result.passthrough);
+        CHECK(strcmp(result.out, input) == 0);
+        owed_async_job_free(job);
+    }
 
     /* Successful transcode publishes atomically and leaves no .part- file. */
     CHECK(unsetenv("OWE_TEST_FFPROBE_MODE") == 0);
