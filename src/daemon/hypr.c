@@ -28,6 +28,7 @@ struct owed_hypr {
     bool all_monitors_off;
     bool locked;
     bool animations_off;
+    bool shell_background_opened;
     int monitor_count;
     char covered[1024];
 };
@@ -269,7 +270,9 @@ int owed_hypr_poll(struct owed_hypr *h) {
     while ((nl = memchr(h->event_buf + consumed, '\n', h->event_len - consumed))) {
         *nl = '\0';
         char *event = h->event_buf + consumed;
-        if (event_is(event, "configreloaded")) {
+        if (strcmp(event, "openlayer>>omarchy-background") == 0) {
+            h->shell_background_opened = true;
+        } else if (event_is(event, "configreloaded")) {
             need_animations = true;
         } else if (event_is(event, "fullscreen") || event_is(event, "openwindow") ||
                    event_is(event, "closewindow") || event_is(event, "movewindow") ||
@@ -296,6 +299,13 @@ int owed_hypr_poll(struct owed_hypr *h) {
     if (need_monitors) request_doc(h, "monitors", &h->monitors_doc, false);
     if (need_clients || need_monitors) recompute(h, need_monitors);
     return (need_clients || need_monitors) ? 1 : 0;
+}
+
+bool owed_hypr_take_shell_background_opened(struct owed_hypr *h) {
+    if (!h) return false;
+    bool opened = h->shell_background_opened;
+    h->shell_background_opened = false;
+    return opened;
 }
 
 bool owed_hypr_any_fullscreen(struct owed_hypr *h) { return h && h->any_fullscreen; }
