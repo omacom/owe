@@ -258,6 +258,7 @@ static int daemon_poll_timeout_ms(int64_t now, int64_t tick_ms, bool have_job,
         clamp_deadline(&timeout, now, tick_ms ? tick_ms + 2000 : now);
     }
     clamp_deadline(&timeout, now, g_app.shell_stop_at_ms);
+    clamp_deadline(&timeout, now, g_app.shell_resuspend_at_ms);
     if (g_app.shell_resync ||
         (strcmp(g_app.source_kind, "still") == 0 && g_app.engine != OWE_ENGINE_SHELL)) {
         clamp_deadline(&timeout, now, g_app.shell_retry_at_ms);
@@ -1344,6 +1345,24 @@ static void resync_shell(void) {
     OWE_INFO("shell background restored after a failed release");
 }
 
+/* A replacement shell starts with its still visible, forgetting our handoff.
+ * Suspending it can map the same namespace as a transparent click catcher;
+ * one extra idempotent call then leaves that surface alone. Do not restart or
+ * reload the renderer just to repeat the shell half of an existing handoff. */
+static void resuspend_shell(void) {
+    owed_app_t *app = &g_app;
+    int64_t now = monotonic_ms();
+    if (owed_hypr_take_shell_background_opened(app->hypr))
+        app->shell_resuspend_at_ms = now;
+    if (app->engine != OWE_ENGINE_RENDERER || app->shell_enabled != 0) {
+        app->shell_resuspend_at_ms = 0;
+        return;
+    }
+    if (!app->shell_resuspend_at_ms || now < app->shell_resuspend_at_ms) return;
+    app->shell_resuspend_at_ms = owed_shell_plugin_set(false) == 0
+                                    ? 0 : monotonic_ms() + SHELL_RESYNC_RETRY_MS;
+}
+
 void owed_app_apply_policy(void) {
     owed_app_t *app = &g_app;
     char cache[PATH_MAX];
@@ -1919,6 +1938,7 @@ int main(int argc, char **argv) {
             owed_supervisor_ensure_running(g_app.supervisor) == 0)
             owed_app_on_renderer_restarted();
         owed_app_apply_policy();
+        resuspend_shell();
 
         if (need_periodic_tick()) {
             if (every_ms(&tick_ms, 2000)) {

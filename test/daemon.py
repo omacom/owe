@@ -9,6 +9,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -144,6 +145,40 @@ def check(condition, message, detail=""):
         sys.exit(1)
 
 
+class Hyprland:
+    def __init__(self, root):
+        directory = root / "hypr/test"
+        directory.mkdir(parents=True)
+        self.events = socket.socket(socket.AF_UNIX)
+        self.events.bind(str(directory / ".socket2.sock"))
+        self.events.listen()
+        self.events.settimeout(10)
+        self.commands = socket.socket(socket.AF_UNIX)
+        self.commands.bind(str(directory / ".socket.sock"))
+        self.commands.listen()
+        self.commands.settimeout(0.1)
+        self.stopped = threading.Event()
+        self.thread = threading.Thread(target=self.serve, daemon=True)
+        self.thread.start()
+
+    def serve(self):
+        while not self.stopped.is_set():
+            try:
+                client, _ = self.commands.accept()
+            except socket.timeout:
+                continue
+            with client:
+                client.settimeout(1)
+                request = client.recv(4096)
+                client.sendall(b'{"int":1}' if request.startswith(b"j/getoption") else b"[]")
+
+    def close(self):
+        self.stopped.set()
+        self.thread.join(timeout=2)
+        self.commands.close()
+        self.events.close()
+
+
 def main():
     owed = Path(sys.argv[1]).resolve()
     owe = Path(sys.argv[2]).resolve()
@@ -167,6 +202,7 @@ def main():
         shell_stub = bin_dir / "omarchy-shell"
         shell_stub.write_text(
             "#!/bin/sh\nprintf '%s timeout=%s\\n' \"$*\" \"$OMARCHY_SHELL_IPC_TIMEOUT\" >>\"$OWE_TEST_SHELL_LOG\"\n"
+            "if [ -e \"$XDG_RUNTIME_DIR/suspend-fail\" ] && { [ \"$4\" = false ] || { [ \"$2\" = setSuspended ] && [ \"$3\" = true ]; }; }; then exit 1; fi\n"
             "if [ -e \"$OWE_TEST_SHELL_FAIL\" ] && { [ \"$4\" = true ] || { [ \"$2\" = setSuspended ] && [ \"$3\" = false ]; }; }; then exit 1; fi\n"
             "exit 0\n")
         shell_stub.chmod(0o755)
@@ -178,14 +214,28 @@ def main():
         env["OWE_TEST_SHELL_LOG"] = str(shell_log)
         env["OWE_TEST_SHELL_FAIL"] = str(root / "shell-fail")
         env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
-        env.pop("HYPRLAND_INSTANCE_SIGNATURE", None)
+        env["HYPRLAND_INSTANCE_SIGNATURE"] = "test"
+        hypr = Hyprland(root)
         daemon_socket = root / "custom/control.sock"
         render_socket = root / "custom/render.sock"
         cli = [str(owe), "--socket", str(daemon_socket)]
         with (root / "daemon.log").open("w") as log:
             daemon = subprocess.Popen([str(root / "owed"), "--socket", str(daemon_socket)],
                                       env=env, stdout=log, stderr=log)
+            events = None
             try:
+                events, _ = hypr.events.accept()
+                def suspended_calls():
+                    return shell_log.read_text().count("background setSuspended true")
+
+                def wait_suspended(count):
+                    deadline = time.monotonic() + 8
+                    while time.monotonic() < deadline:
+                        if shell_log.exists() and suspended_calls() >= count:
+                            return
+                        time.sleep(0.02)
+                    check(False, "restarted shell is suspended again", shell_log.read_text())
+
                 deadline = time.monotonic() + 10
                 while not render_socket.exists():
                     if daemon.poll() is not None or time.monotonic() > deadline:
@@ -213,6 +263,34 @@ def main():
                 check(disable, "daemon disabled the shell background for the video")
                 check("setSuspended true timeout=4s" in text,
                       "the shell gets longer than omarchy-shell's default to answer", text)
+                before_restart = suspended_calls()
+                commands_before_restart = commands_path.read_text().splitlines()
+                events.sendall(b"openlayer>>unrelated\nopenlayer>>omarchy-background-extra\n")
+                time.sleep(0.1)
+                check(suspended_calls() == before_restart, "unrelated layers leave the shell alone")
+                events.sendall(b"openlayer>>omarchy-back")
+                time.sleep(0.05)
+                events.sendall(b"ground\n")
+                wait_suspended(before_restart + 1)
+                before_repeat = suspended_calls()
+                events.sendall(b"openlayer>>omarchy-background\n")
+                wait_suspended(before_repeat + 1)
+                (root / "suspend-fail").touch()
+                before_failure = suspended_calls()
+                events.sendall(b"openlayer>>omarchy-background\n")
+                wait_suspended(before_failure + 1)
+                # The replacement may draw its layer before its IPC is ready.
+                # A failed call must be retried even without another event.
+                deadline = time.monotonic() + 5
+                while "shell background disable failed" not in (root / "daemon.log").read_text():
+                    check(time.monotonic() < deadline, "the shell failure reached the daemon")
+                    time.sleep(0.02)
+                (root / "suspend-fail").unlink()
+                wait_suspended(before_failure + 2)
+                new_commands = [json.loads(line) for line in commands_path.read_text().splitlines()
+                                [len(commands_before_restart):]]
+                check(not any(command["cmd"] in ("load", "fade") for command in new_commands),
+                      "shell restart does not reload the video or resend its fade", json.dumps(new_commands))
                 result = subprocess.run(cli + ["status"], env=env, capture_output=True, text=True, timeout=5)
                 check(result.returncode == 0 and json.loads(result.stdout)["status"] == "ok",
                       "the CLI reaches a custom daemon socket", result.stderr)
@@ -395,6 +473,10 @@ def main():
                     time.sleep(0.1)
                 check(status["engine"] == "shell", "daemon reports the shell engine",
                       json.dumps(status))
+                before_still = suspended_calls()
+                events.sendall(b"openlayer>>omarchy-background\n")
+                time.sleep(0.1)
+                check(suspended_calls() == before_still, "a shell-owned still is never suspended")
                 renderer_parked = False
                 deadline = time.monotonic() + 5
                 while time.monotonic() < deadline:
@@ -555,6 +637,9 @@ def main():
                 except subprocess.TimeoutExpired:
                     daemon.kill()
                     daemon.wait()
+                if events is not None:
+                    events.close()
+                hypr.close()
     print("daemon pause after failed load passed")
 
 

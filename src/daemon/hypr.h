@@ -8,6 +8,7 @@ struct owed_hypr *owed_hypr_new(void);
 void owed_hypr_free(struct owed_hypr *h);
 int owed_hypr_event_fd(struct owed_hypr *h);
 int owed_hypr_poll(struct owed_hypr *h);
+bool owed_hypr_take_shell_background_opened(struct owed_hypr *h);
 void owed_hypr_tick(struct owed_hypr *h);
 
 bool owed_hypr_any_fullscreen(struct owed_hypr *h);
