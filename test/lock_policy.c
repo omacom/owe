@@ -497,6 +497,8 @@ int main(void) {
     g_app.renderer_retry_at_ms = 0;
     g_app.engine = OWE_ENGINE_SHELL;
     g_app.shell_enabled = 1;
+    g_app.shell_fallback = false;
+    g_app.shell_verify_left = 0;
     shell_plugin_enabled = true;
     shell_plugin_calls = 0;
     renderer.starts = 0;
@@ -1172,12 +1174,48 @@ int main(void) {
         CHECK(strstr(supervisor_last, "\"cmd\":\"park\"") == NULL);
         CHECK(g_app.engine == OWE_ENGINE_SHELL && g_app.shell_stop_at_ms > monotonic_ms());
 
-        /* Next verification succeeds: renderer parks and idle poll sleeps (-1). */
-        shell_verify_result = OWE_SHELL_VERIFY_OK;
-        g_app.shell_stop_at_ms = monotonic_ms() - 1;
-        process_shell_handoff();
-        CHECK(shell_verify_calls == 2 && g_app.shell_verify_left == 0 && !g_app.shell_fallback);
-        CHECK(strstr(supervisor_last, "\"cmd\":\"park\"") != NULL);
+        /* Warm and intro preparation must be rejected while handoff
+         * verification is pending, without clearing verification or arming the
+         * warm timer, and lock/warm-timer paths must not stop the renderer. */
+        {
+            char intro[] = "/tmp/owe-verify-intro-XXXXXX";
+            int fd = mkstemp(intro);
+            int64_t stop_at = g_app.shell_stop_at_ms;
+            int verify_left = g_app.shell_verify_left;
+            int stops = renderer.stops;
+            CHECK(fd >= 0);
+            close(fd);
+            supervisor_last[0] = '\0';
+            CHECK(owed_app_warm_renderer() == -1);
+            CHECK(g_app.shell_verify_left == verify_left && g_app.shell_stop_at_ms == stop_at);
+            CHECK(g_app.renderer_warm_until_ms == 0);
+            CHECK(owed_app_prepare_intro(intro) == -1);
+            CHECK(g_app.shell_verify_left == verify_left && g_app.shell_stop_at_ms == stop_at);
+            CHECK(g_app.renderer_warm_until_ms == 0 && !g_app.intro_prepared);
+            CHECK(supervisor_last[0] == '\0');
+            renderer.late_ready = true;
+            poll_late_renderer();
+            CHECK(g_app.renderer_warm_until_ms == 0);
+            g_app.renderer_warm_until_ms = monotonic_ms() - 1;
+            hypr.locked = true;
+            process_shell_handoff();
+            hypr.locked = false;
+            CHECK(renderer.stops == stops && g_app.renderer_warm_until_ms == 0);
+            CHECK(g_app.shell_verify_left == verify_left && g_app.shell_stop_at_ms == stop_at);
+
+            /* Next verification succeeds: renderer parks, and warm/prepare now
+             * succeed before idle sleep (-1). */
+            shell_verify_result = OWE_SHELL_VERIFY_OK;
+            g_app.shell_stop_at_ms = monotonic_ms() - 1;
+            process_shell_handoff();
+            CHECK(shell_verify_calls == 2 && g_app.shell_verify_left == 0 && !g_app.shell_fallback);
+            CHECK(strstr(supervisor_last, "\"cmd\":\"park\"") != NULL);
+            g_app.renderer_warm_until_ms = 0;
+            CHECK(owed_app_warm_renderer() == 0 && g_app.renderer_warm_until_ms > monotonic_ms());
+            CHECK(owed_app_prepare_intro(intro) == 0 && g_app.intro_prepared);
+            clear_prepared_intro();
+            unlink(intro);
+        }
         g_app.renderer_warm_until_ms = 0;
         renderer.down = true;
         hypr.event_fd = 10;

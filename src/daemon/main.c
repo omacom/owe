@@ -327,6 +327,7 @@ static int switch_to_shell(void) {
     app->shell_enabled = 1;
     app->shell_resync = false;
     app->shell_verify_left = verify ? SHELL_HANDOFF_VERIFY_TRIES : 0;
+    if (!verify) app->shell_fallback = false;
     app->engine = OWE_ENGINE_SHELL;
     app->media_pending = false;
     app->media_ready = true;
@@ -526,7 +527,9 @@ static void process_shell_handoff(void) {
         bool login_waiting = app->login_intro_until_ms && app->engine == OWE_ENGINE_NONE;
         app->renderer_warm_until_ms = 0;
         clear_prepared_intro();
-        if (app->engine == OWE_ENGINE_SHELL || login_waiting) owed_supervisor_stop(app->supervisor);
+        if ((app->engine == OWE_ENGINE_SHELL && app->shell_verify_left == 0) || login_waiting) {
+            owed_supervisor_stop(app->supervisor);
+        }
     }
 }
 
@@ -545,7 +548,7 @@ static void poll_late_renderer(void) {
     }
     owed_app_apply_policy();
     if (app->engine == OWE_ENGINE_SHELL && !app->handoff_pending && !app->intro_active &&
-        !app->renderer_warm_until_ms) {
+        app->shell_verify_left == 0 && !app->renderer_warm_until_ms) {
         app->renderer_warm_until_ms = monotonic_ms() + RENDERER_WARM_MS;
     }
 }
@@ -736,7 +739,8 @@ static int warm_renderer(bool startup) {
     if (!startup) owed_app_refresh_monitors_if_idle();
     if (!app->supervisor || app->intro_active ||
         (startup ? app->engine != OWE_ENGINE_NONE :
-                   (app->engine != OWE_ENGINE_SHELL || app->shell_enabled != 1)) ||
+                   (app->engine != OWE_ENGINE_SHELL || app->shell_enabled != 1 ||
+                    app->shell_verify_left > 0)) ||
         (app->power && (owed_power_locked(app->power) || owed_power_sleeping(app->power))) ||
         (app->hypr && owed_hypr_locked(app->hypr))) return -1;
     if (ensure_renderer() != 0) return -1;
@@ -775,7 +779,6 @@ static int prepare_intro(const char *path, bool startup) {
         g_app.intro_prepared_mtime = st.st_mtim;
         g_app.intro_prepared_ctime = st.st_ctim;
         g_app.shell_stop_at_ms = 0;
-        g_app.shell_verify_left = 0;
         rc = 0;
     } else {
         clear_prepared_intro();
