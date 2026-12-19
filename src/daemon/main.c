@@ -57,6 +57,9 @@ static bool battery_poster_active(void) {
 #define RENDERER_WARM_MS 60000
 #define SHUTDOWN_HANDBACK_MS 300
 #define SHELL_START_WAIT_MS 20000
+#define SHELL_STOP_DELAY_MS 2000
+#define SHELL_HANDOFF_VERIFY_TRIES 5
+#define SHELL_HANDOFF_VERIFY_RETRY_MS 1000
 /* How long a newly linked still waits for an intro before its theme loop. */
 #define THEME_LOOP_DELAY_MS 1500
 
@@ -82,7 +85,8 @@ static int64_t monotonic_ms(void) {
  * have to suspend it instead, and a suspend sent to a shell that is busy loading
  * can run after owed gave up on it, hiding the wallpaper until the next retry. */
 static bool shell_starting(void) {
-    return g_app.shell_enabled == -1 && monotonic_ms() < g_app.shell_start_until_ms;
+    return g_app.shell_enabled == -1 && g_app.engine == OWE_ENGINE_NONE &&
+           monotonic_ms() < g_app.shell_start_until_ms;
 }
 
 static void copy_path(char *dst, size_t size, const char *src) {
@@ -295,6 +299,7 @@ static int switch_to_shell(void) {
     owed_app_t *app = &g_app;
     int64_t now = monotonic_ms();
     bool held = false;
+    bool used_plugin_enable = false;
     if (now < app->shell_retry_at_ms) return -1;
     /* The shell call can take seconds, and the renderer parks 2 seconds after
      * it. Hold the current video frame for that time instead of decoding and
@@ -303,7 +308,7 @@ static int switch_to_shell(void) {
         owed_render_is_alive(app->supervisor) && owed_supervisor_pause(app->supervisor) == 0) {
         held = true;
     }
-    if (app->shell_enabled != 1 && owed_shell_plugin_set(true) != 0) {
+    if (app->shell_enabled != 1 && owed_shell_plugin_set(true, &used_plugin_enable) != 0) {
         if (held) owed_supervisor_resume(app->supervisor);
         now = monotonic_ms();
         if (shell_starting()) {
@@ -316,9 +321,12 @@ static int switch_to_shell(void) {
             now + (now < app->shell_start_until_ms ? SHELL_START_RETRY_MS : 30000);
         return -1;
     }
+    bool verify = (app->shell_fallback || used_plugin_enable) &&
+                  owed_render_is_alive(app->supervisor);
     app->shell_retry_at_ms = 0;
     app->shell_enabled = 1;
     app->shell_resync = false;
+    app->shell_verify_left = verify ? SHELL_HANDOFF_VERIFY_TRIES : 0;
     app->engine = OWE_ENGINE_SHELL;
     app->media_pending = false;
     app->media_ready = true;
@@ -327,9 +335,10 @@ static int switch_to_shell(void) {
     app->loaded_path[0] = '\0';
     app->loaded_kind[0] = '\0';
     app->restore_path[0] = '\0';
+    app->renderer_warm_until_ms = 0;
     /* Keep the renderer's identical still alive while Quickshell recreates
      * the background surface. On slower boots that takes more than a second. */
-    app->shell_stop_at_ms = monotonic_ms() + 2000;
+    app->shell_stop_at_ms = monotonic_ms() + SHELL_STOP_DELAY_MS;
     return 0;
 }
 
@@ -358,7 +367,7 @@ static int activate_renderer(void) {
     if (!owed_render_is_alive(app->supervisor)) {
         return -1;
     }
-    if (app->shell_enabled != 0 && owed_shell_plugin_set(false) != 0) {
+    if (app->shell_enabled != 0 && owed_shell_plugin_set(false, NULL) != 0) {
         /* A busy shell can run a call after omarchy-shell gave up on it, so
          * the shell may have let go of its still after all. */
         if (app->shell_enabled == 1) app->shell_resync = true;
@@ -370,6 +379,7 @@ static int activate_renderer(void) {
     }
     app->engine = OWE_ENGINE_RENDERER;
     app->shell_stop_at_ms = 0;
+    app->shell_verify_left = 0;
     app->shell_enabled = 0;
     app->shell_resync = false;
     return 0;
@@ -397,6 +407,7 @@ static int switch_to_renderer(bool still) {
     OWE_WARN("shell suspend failed, the renderer draws the still anyway");
     app->engine = OWE_ENGINE_RENDERER;
     app->shell_stop_at_ms = 0;
+    app->shell_verify_left = 0;
     app->renderer_retry_at_ms = 0;
     return 0;
 }
@@ -465,15 +476,44 @@ static void process_shell_handoff(void) {
         /* A video chosen before this still's renderer was released is loading
          * behind the shell. Parking that renderer drops the load, the ready
          * timeout fires, and the still stays up. */
-        if (!app->handoff_pending && app->engine == OWE_ENGINE_SHELL &&
-            owed_render_is_alive(app->supervisor)) {
-            char reply[1024];
-            if (owed_supervisor_send(app->supervisor, "{\"cmd\":\"park\"}", reply, sizeof(reply)) == 0 &&
-                owe_json_ok(reply)) {
-                app->renderer_warm_until_ms = monotonic_ms() + RENDERER_WARM_MS;
-                OWE_INFO("renderer parked, the shell draws the still");
-            } else {
-                owed_supervisor_stop(app->supervisor);
+        if (!app->handoff_pending && app->engine == OWE_ENGINE_SHELL) {
+            if (app->shell_verify_left > 0) {
+                enum owed_shell_verify_result verify = owed_shell_background_verify();
+                if (verify != OWE_SHELL_VERIFY_OK) {
+                    app->shell_verify_left--;
+                    if (app->shell_verify_left > 0) {
+                        int64_t delay = SHELL_HANDOFF_VERIFY_RETRY_MS;
+                        if (verify == OWE_SHELL_VERIFY_DISABLED) {
+                            OWE_WARN("shell background not enabled after handoff, retrying enable");
+                            if (owed_shell_plugin_set(true, NULL) == 0) {
+                                delay = SHELL_STOP_DELAY_MS;
+                            }
+                        } else {
+                            OWE_WARN("shell unreachable during handoff verification, keeping renderer");
+                        }
+                        app->shell_stop_at_ms = monotonic_ms() + delay;
+                        return;
+                    }
+                    OWE_WARN("shell handoff verification failed, keeping the renderer for the still");
+                    app->shell_fallback = true;
+                    app->shell_enabled = -1;
+                    app->engine = OWE_ENGINE_RENDERER;
+                    app->shell_retry_at_ms = monotonic_ms() + 30000;
+                    return;
+                }
+                app->shell_verify_left = 0;
+                app->shell_fallback = false;
+                OWE_INFO("shell handoff verified");
+            }
+            if (owed_render_is_alive(app->supervisor)) {
+                char reply[1024];
+                if (owed_supervisor_send(app->supervisor, "{\"cmd\":\"park\"}", reply, sizeof(reply)) == 0 &&
+                    owe_json_ok(reply)) {
+                    app->renderer_warm_until_ms = monotonic_ms() + RENDERER_WARM_MS;
+                    OWE_INFO("renderer parked, the shell draws the still");
+                } else {
+                    owed_supervisor_stop(app->supervisor);
+                }
             }
         }
     }
@@ -735,6 +775,7 @@ static int prepare_intro(const char *path, bool startup) {
         g_app.intro_prepared_mtime = st.st_mtim;
         g_app.intro_prepared_ctime = st.st_ctim;
         g_app.shell_stop_at_ms = 0;
+        g_app.shell_verify_left = 0;
         rc = 0;
     } else {
         clear_prepared_intro();
@@ -865,6 +906,7 @@ int owed_app_start_intro(const char *path, bool from_still, bool hold) {
     app->intro_handoff_paused = false;
     app->intro_phase_deadline_ms = monotonic_ms() + INTRO_PREPARE_TIMEOUT_MS;
     app->shell_stop_at_ms = 0;
+    app->shell_verify_left = 0;
     OWE_INFO("intro preparing: %s", path);
     return 0;
 fail:
@@ -1335,7 +1377,7 @@ static void resync_shell(void) {
     owed_app_t *app = &g_app;
     int64_t now = monotonic_ms();
     if (!app->shell_resync || now < app->shell_retry_at_ms) return;
-    if (owed_shell_plugin_set(true) != 0) {
+    if (owed_shell_plugin_set(true, NULL) != 0) {
         app->shell_retry_at_ms = now + SHELL_RESYNC_RETRY_MS;
         return;
     }
@@ -1377,6 +1419,9 @@ void owed_app_apply_policy(void) {
             resync_shell();
             return;
         }
+    } else {
+        app->shell_fallback = false;
+        app->shell_verify_left = 0;
     }
     if (app->engine == OWE_ENGINE_SHELL && app->shell_enabled == 1) {
         /* Keep the shell's still on screen while the renderer loads behind
@@ -1389,6 +1434,7 @@ void owed_app_apply_policy(void) {
             /* The delayed park only covers the shell taking the still over.
              * This renderer is now loading the video that replaces it. */
             app->shell_stop_at_ms = 0;
+            app->shell_verify_left = 0;
             OWE_INFO("renderer loading behind the shell's still");
         }
     } else if (app->engine != OWE_ENGINE_RENDERER || (!shell_engine && app->shell_enabled != 0)) {
@@ -1396,6 +1442,9 @@ void owed_app_apply_policy(void) {
             return;
         }
         OWE_INFO("engine: renderer");
+    }
+    if (shell_engine) {
+        app->shell_fallback = true;
     }
     if (app->job) {
         if (strcmp(app->loaded_kind, "video") == 0 && owed_policy_should_pause(app->policy))
@@ -1939,7 +1988,7 @@ int main(int argc, char **argv) {
         /* The shell draws its still a few frames after it answers. Stopping
          * the renderer before then leaves the screen empty in between, which
          * a logout showed as a black flash. */
-        if (owed_shell_plugin_set(true) == 0) {
+        if (owed_shell_plugin_set(true, NULL) == 0) {
             /* A signal cuts a sleep short, so wait out the whole allowance. */
             int64_t until = monotonic_ms() + SHUTDOWN_HANDBACK_MS;
             int64_t left;

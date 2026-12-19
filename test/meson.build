@@ -74,6 +74,10 @@ test('busy-shell-handoff', find_program('python3'),
   args : [files('busy_shell_handoff.py'), owed.full_path()],
   depends : owed, timeout : 90)
 
+test('fallback-handoff', find_program('python3'),
+  args : [files('fallback_handoff.py'), owed.full_path()],
+  depends : owed, timeout : 90)
+
 feed_test = executable('owe-feed-test',
   files('feed.c', '../src/common/common_ipc.c', '../src/common/xdg.c', '../src/common/log.c'),
   include_directories : [common_inc, include_directories('../src/render')],

@@ -54,6 +54,11 @@ typedef struct owed_app {
     /* A shell call that timed out may still run once the busy shell gets to
      * it, so after a failed release the shell is asked to draw the still again. */
     bool shell_resync;
+    /* The renderer is drawing a still because the shell could not take it.
+     * The next handoff back to the shell is verified before parking it. */
+    bool shell_fallback;
+    /* Remaining bounded verification checks before parking the renderer. */
+    int shell_verify_left;
     int64_t renderer_retry_at_ms;
     /* Until this time a shell owed has never reached may still be starting. */
     int64_t shell_start_until_ms;
