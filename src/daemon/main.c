@@ -64,6 +64,7 @@ static bool battery_poster_active(void) {
 #define THEME_LOOP_DELAY_MS 1500
 
 static void set_source(const char *path, owe_media_kind_t kind);
+static void on_renderer_replaced(void);
 #define SHELL_START_RETRY_MS 1000
 #define SHELL_RESYNC_RETRY_MS 5000
 /* How long an intro held on its first frame waits to be asked to play. */
@@ -93,6 +94,9 @@ static bool shell_starting(void) {
 static char g_crash_source[PATH_MAX];
 static char g_crash_loaded[PATH_MAX];
 static int g_crash_count;
+/* A death was counted and its replacement renderer has not come up yet. It
+ * may come up after the start wait, through poll_late_renderer. */
+static bool g_death_pending;
 
 static void copy_path(char *dst, size_t size, const char *src) {
     size_t len = strlen(src);
@@ -509,7 +513,11 @@ static void poll_late_renderer(void) {
     }
     app->renderer_retry_at_ms = 0;
     if (app->engine == OWE_ENGINE_RENDERER) {
-        owed_app_on_renderer_restarted();
+        if (g_death_pending) {
+            on_renderer_replaced();
+        } else {
+            owed_app_on_renderer_restarted();
+        }
         return;
     }
     owed_app_apply_policy();
@@ -1529,44 +1537,52 @@ static void reset_after_restart(void) {
 }
 
 void owed_app_on_renderer_restarted(void) {
+    g_death_pending = false;
     reset_after_restart();
     owed_app_apply_policy();
 }
 
 /* A renderer that died while media was still loading counts against that
- * media. After RENDER_CRASH_LIMIT deaths in a row the background fails as a
- * load would: a theme loop gives way to its still, and a video goes back to
- * the media that last played. Without this the restart clears the failure
- * and loads the same file into the new renderer every two seconds. */
-static void on_renderer_died_restarted(void) {
+ * media. The death is counted once, when it is seen, so a replacement that
+ * comes up late still counts it. */
+static void note_renderer_death(void) {
     owed_app_t *app = &g_app;
-    char crashed[PATH_MAX];
-    char crashed_kind[sizeof(app->loaded_kind)];
-    bool loading = app->media_pending && *app->loaded_path;
-    copy_path(crashed, sizeof(crashed), app->loaded_path);
-    copy_path(crashed_kind, sizeof(crashed_kind), app->loaded_kind);
-    if (!loading) {
+    if (g_death_pending) {
+        return;
+    }
+    g_death_pending = true;
+    if (!app->media_pending || !*app->loaded_path) {
         g_crash_count = 0;
     } else if (g_crash_count > 0 && strcmp(g_crash_source, app->source_path) == 0 &&
-               strcmp(g_crash_loaded, crashed) == 0) {
+               strcmp(g_crash_loaded, app->loaded_path) == 0) {
         g_crash_count++;
     } else {
         copy_path(g_crash_source, sizeof(g_crash_source), app->source_path);
-        copy_path(g_crash_loaded, sizeof(g_crash_loaded), crashed);
+        copy_path(g_crash_loaded, sizeof(g_crash_loaded), app->loaded_path);
         g_crash_count = 1;
     }
+}
+
+/* The renderer that replaces a dead one is up. After RENDER_CRASH_LIMIT
+ * deaths in a row the background fails as a load would: a theme loop gives
+ * way to its still, and a video goes back to the media that last played.
+ * Without this the restart clears the failure and loads the same file into
+ * the new renderer every two seconds. */
+static void on_renderer_replaced(void) {
+    owed_app_t *app = &g_app;
+    g_death_pending = false;
     reset_after_restart();
-    if (g_crash_count >= RENDER_CRASH_LIMIT) {
-        bool poster = strcmp(crashed_kind, "still") == 0 && battery_poster_active() &&
-                      strcmp(crashed, app->source_path) != 0;
+    if (g_crash_count >= RENDER_CRASH_LIMIT && strcmp(g_crash_source, app->source_path) == 0) {
+        bool poster = battery_poster_active() && strcmp(g_crash_loaded, app->source_path) != 0 &&
+                      owe_kind_from_path(g_crash_loaded) == OWE_KIND_STILL;
         g_crash_count = 0;
         copy_path(poster ? app->poster_fail_path : app->fail_path,
                   sizeof(app->fail_path), app->source_path);
         OWE_WARN("renderer died %d times loading %s, giving up on it",
-                 RENDER_CRASH_LIMIT, crashed);
+                 RENDER_CRASH_LIMIT, g_crash_loaded);
         /* process_theme_loop puts a failed theme loop's still back. */
         if (!*app->loop_still && *app->restore_path &&
-            strcmp(app->restore_path, crashed) != 0 &&
+            strcmp(app->restore_path, g_crash_loaded) != 0 &&
             load_if_needed(app->restore_path, app->restore_kind) == 0) {
             OWE_INFO("recovered to %s", app->restore_path);
             apply_playback_state();
@@ -1638,6 +1654,9 @@ static void set_source(const char *path, owe_media_kind_t kind) {
     snprintf(app->source_path, sizeof(app->source_path), "%s", path);
     snprintf(app->source_kind, sizeof(app->source_kind), "%s", owe_kind_to_string(kind));
     app->fail_path[0] = '\0';
+    /* Crashes on an earlier selection, or on the file a refresh replaces, do
+     * not use up the tries of this one. */
+    g_crash_count = 0;
     app->poster_fail_path[0] = '\0';
     owed_policy_recompute(app->policy);
     owed_app_apply_policy();
@@ -1941,9 +1960,10 @@ int main(int argc, char **argv) {
                 if (g_app.running && g_app.engine == OWE_ENGINE_RENDERER &&
                     !g_app.intro_active && !owed_render_is_alive(g_app.supervisor)) {
                     OWE_WARN("renderer died, restarting");
+                    note_renderer_death();
                     int started = owed_supervisor_ensure_running(g_app.supervisor);
                     if (started == 0) {
-                        on_renderer_died_restarted();
+                        on_renderer_replaced();
                     } else if (started < 0) {
                         OWE_ERROR("renderer restart failed");
                     }
@@ -1971,9 +1991,10 @@ int main(int argc, char **argv) {
         process_shell_handoff();
         process_theme_loop();
         if (g_app.engine == OWE_ENGINE_RENDERER && !g_app.intro_active &&
-            !owed_render_is_alive(g_app.supervisor) &&
-            owed_supervisor_ensure_running(g_app.supervisor) == 0)
-            on_renderer_died_restarted();
+            !owed_render_is_alive(g_app.supervisor)) {
+            note_renderer_death();
+            if (owed_supervisor_ensure_running(g_app.supervisor) == 0) on_renderer_replaced();
+        }
         owed_app_apply_policy();
 
         if (need_periodic_tick()) {

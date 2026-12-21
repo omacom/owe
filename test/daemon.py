@@ -287,7 +287,13 @@ def main():
                 good_loads = len(loads_of("/good.mp4"))
                 check(call(daemon_socket, "set", path=str(root / "crash.mp4"))["status"] == "ok",
                       "daemon accepts a video that crashes the renderer")
-                deadline = time.monotonic() + 20
+                # The renderer after the second death misses the start wait,
+                # and that death must count all the same.
+                deadline = time.monotonic() + 10
+                while time.monotonic() < deadline and len(loads_of("/crash.mp4")) < 2:
+                    time.sleep(0.05)
+                (root / "slow-start").write_text("8")
+                deadline = time.monotonic() + 30
                 while time.monotonic() < deadline:
                     status = call(daemon_socket, "status")
                     if (status["failed_path"].endswith("crash.mp4") and status["media_ready"] and
