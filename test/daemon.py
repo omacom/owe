@@ -555,6 +555,23 @@ def main():
                 except subprocess.TimeoutExpired:
                     daemon.kill()
                     daemon.wait()
+
+        # A daemon that crashed or was killed never gave the background back,
+        # so the unit's ExecStopPost does it, as systemd runs it after the stop.
+        unit = (Path(__file__).resolve().parent.parent / "systemd/owed.service").read_text()
+        stop_post = [line.split("=", 1)[1] for line in unit.splitlines() if line.startswith("ExecStopPost=")]
+        check(len(stop_post) == 1 and stop_post[0].startswith("-%h/.local/bin/owed "),
+              "the unit gives the background back after owed stops", unit)
+        command = [str(root / "owed")] + stop_post[0].split()[1:]
+        for result, handed_back in (("signal", True), ("core-dump", True), ("success", False)):
+            before = shell_log.read_text() if shell_log.exists() else ""
+            reply = subprocess.run(command, env=dict(env, SERVICE_RESULT=result),
+                                   capture_output=True, text=True, timeout=15)
+            added = (shell_log.read_text() if shell_log.exists() else "")[len(before):]
+            check(reply.returncode == 0, f"ExecStopPost succeeds after a {result} stop", reply.stderr)
+            check(("background setSuspended false" in added) == handed_back,
+                  f"ExecStopPost {'gives' if handed_back else 'leaves'} the background "
+                  f"{'back to the shell' if handed_back else 'alone'} after a {result} stop", added)
     print("daemon pause after failed load passed")
 
 
