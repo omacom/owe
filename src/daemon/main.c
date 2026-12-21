@@ -50,6 +50,9 @@ static bool battery_poster_active(void) {
 }
 
 #define MEDIA_READY_TIMEOUT_MS 5000
+/* Renderer deaths in a row while one background loads before it counts as
+ * failed, so a file that crashes the decoder is not reloaded forever. */
+#define RENDER_CRASH_LIMIT 3
 #define INTRO_PREPARE_TIMEOUT_MS 3000
 #define INTRO_FINISH_TIMEOUT_MS 5000
 #define INTRO_FADE_OUT_MS 750
@@ -84,6 +87,12 @@ static int64_t monotonic_ms(void) {
 static bool shell_starting(void) {
     return g_app.shell_enabled == -1 && monotonic_ms() < g_app.shell_start_until_ms;
 }
+
+/* The background and the file that were loading when the renderer last died,
+ * and how many times in a row it died loading them. */
+static char g_crash_source[PATH_MAX];
+static char g_crash_loaded[PATH_MAX];
+static int g_crash_count;
 
 static void copy_path(char *dst, size_t size, const char *src) {
     size_t len = strlen(src);
@@ -1219,6 +1228,7 @@ static void check_media_ready(void) {
         }
         app->media_pending = false;
         app->media_ready = true;
+        g_crash_count = 0;
         copy_path(app->last_good_path, sizeof(app->last_good_path), app->loaded_path);
         copy_path(app->last_good_kind, sizeof(app->last_good_kind), app->loaded_kind);
         OWE_INFO("media ready: %s", app->loaded_path);
@@ -1495,7 +1505,7 @@ void owed_app_on_job_done(void) {
     owed_app_apply_policy();
 }
 
-void owed_app_on_renderer_restarted(void) {
+static void reset_after_restart(void) {
     /* A new renderer has none of the intro, so nothing of it is on screen now. */
     if (g_app.intro_active) {
         g_app.intro_renderer_lost = true;
@@ -1516,6 +1526,52 @@ void owed_app_on_renderer_restarted(void) {
     g_last_skip[0] = '\0';
     g_skip_synced = false;
     owed_supervisor_fade(g_app.supervisor, g_app.config.fade_ms);
+}
+
+void owed_app_on_renderer_restarted(void) {
+    reset_after_restart();
+    owed_app_apply_policy();
+}
+
+/* A renderer that died while media was still loading counts against that
+ * media. After RENDER_CRASH_LIMIT deaths in a row the background fails as a
+ * load would: a theme loop gives way to its still, and a video goes back to
+ * the media that last played. Without this the restart clears the failure
+ * and loads the same file into the new renderer every two seconds. */
+static void on_renderer_died_restarted(void) {
+    owed_app_t *app = &g_app;
+    char crashed[PATH_MAX];
+    char crashed_kind[sizeof(app->loaded_kind)];
+    bool loading = app->media_pending && *app->loaded_path;
+    copy_path(crashed, sizeof(crashed), app->loaded_path);
+    copy_path(crashed_kind, sizeof(crashed_kind), app->loaded_kind);
+    if (!loading) {
+        g_crash_count = 0;
+    } else if (g_crash_count > 0 && strcmp(g_crash_source, app->source_path) == 0 &&
+               strcmp(g_crash_loaded, crashed) == 0) {
+        g_crash_count++;
+    } else {
+        copy_path(g_crash_source, sizeof(g_crash_source), app->source_path);
+        copy_path(g_crash_loaded, sizeof(g_crash_loaded), crashed);
+        g_crash_count = 1;
+    }
+    reset_after_restart();
+    if (g_crash_count >= RENDER_CRASH_LIMIT) {
+        bool poster = strcmp(crashed_kind, "still") == 0 && battery_poster_active() &&
+                      strcmp(crashed, app->source_path) != 0;
+        g_crash_count = 0;
+        copy_path(poster ? app->poster_fail_path : app->fail_path,
+                  sizeof(app->fail_path), app->source_path);
+        OWE_WARN("renderer died %d times loading %s, giving up on it",
+                 RENDER_CRASH_LIMIT, crashed);
+        /* process_theme_loop puts a failed theme loop's still back. */
+        if (!*app->loop_still && *app->restore_path &&
+            strcmp(app->restore_path, crashed) != 0 &&
+            load_if_needed(app->restore_path, app->restore_kind) == 0) {
+            OWE_INFO("recovered to %s", app->restore_path);
+            apply_playback_state();
+        }
+    }
     owed_app_apply_policy();
 }
 
@@ -1887,7 +1943,7 @@ int main(int argc, char **argv) {
                     OWE_WARN("renderer died, restarting");
                     int started = owed_supervisor_ensure_running(g_app.supervisor);
                     if (started == 0) {
-                        owed_app_on_renderer_restarted();
+                        on_renderer_died_restarted();
                     } else if (started < 0) {
                         OWE_ERROR("renderer restart failed");
                     }
@@ -1917,7 +1973,7 @@ int main(int argc, char **argv) {
         if (g_app.engine == OWE_ENGINE_RENDERER && !g_app.intro_active &&
             !owed_render_is_alive(g_app.supervisor) &&
             owed_supervisor_ensure_running(g_app.supervisor) == 0)
-            owed_app_on_renderer_restarted();
+            on_renderer_died_restarted();
         owed_app_apply_policy();
 
         if (need_periodic_tick()) {
