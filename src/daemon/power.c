@@ -1,6 +1,7 @@
 #include "power.h"
 #include <stdint.h>
 #include <time.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <systemd/sd-bus.h>
@@ -11,6 +12,7 @@
 
 struct owed_power {
     sd_bus *system;
+    char *session;
     int64_t retry_at_ms;
     bool on_battery;
     bool locked;
@@ -64,6 +66,44 @@ static int sleep_signal(sd_bus_message *m, void *userdata, sd_bus_error *error) 
     return 0;
 }
 
+/* Returns whether the property was read and differs from *field. */
+static bool get_property(struct owed_power *p, const char *service, const char *path, const char *iface,
+                         const char *name, bool *field) {
+    int value;
+    if (sd_bus_get_property_trivial(p->system, service, path, iface, name, NULL, 'b', &value) < 0 ||
+        *field == (bool)value)
+        return false;
+    *field = value;
+    return true;
+}
+
+static bool refresh(struct owed_power *p) {
+    bool changed = get_property(p, "org.freedesktop.UPower", "/org/freedesktop/UPower", "org.freedesktop.UPower",
+                                "OnBattery", &p->on_battery);
+    changed |= get_property(p, "org.freedesktop.login1", "/org/freedesktop/login1", "org.freedesktop.login1.Manager",
+                            "PreparingForSleep", &p->sleeping);
+    if (p->session)
+        changed |= get_property(p, "org.freedesktop.login1", p->session, "org.freedesktop.login1.Session",
+                                "LockedHint", &p->locked);
+    return changed;
+}
+
+/* A service that started late (UPower is bus-activated) or restarted sends no PropertiesChanged. */
+static int owner_changed(sd_bus_message *m, void *userdata, sd_bus_error *error) {
+    const char *new_owner;
+    (void)error;
+    if (sd_bus_message_read(m, "sss", NULL, NULL, &new_owner) >= 0 && *new_owner && refresh(userdata))
+        owed_app_on_policy_changed();
+    return 0;
+}
+
+static void watch_owner(struct owed_power *p, const char *service) {
+    char match[128];
+    snprintf(match, sizeof match,
+             "type='signal',sender='org.freedesktop.DBus',member='NameOwnerChanged',arg0='%s'", service);
+    sd_bus_add_match(p->system, NULL, match, owner_changed, p);
+}
+
 static int64_t power_now_ms(void) {
     struct timespec now;
     clock_gettime(CLOCK_MONOTONIC, &now);
@@ -74,13 +114,8 @@ static void connect_system(struct owed_power *p) {
     p->retry_at_ms = power_now_ms() + 30000;
     if (sd_bus_open_system(&p->system) < 0) return;
     sd_bus_set_method_call_timeout(p->system, 500000);
-    int value = 0;
-    if (sd_bus_get_property_trivial(p->system, "org.freedesktop.UPower", "/org/freedesktop/UPower",
-                                   "org.freedesktop.UPower", "OnBattery", NULL, 'b', &value) >= 0)
-        p->on_battery = value;
-    if (sd_bus_get_property_trivial(p->system, "org.freedesktop.login1", "/org/freedesktop/login1",
-                                   "org.freedesktop.login1.Manager", "PreparingForSleep", NULL, 'b', &value) >= 0)
-        p->sleeping = value;
+    watch_owner(p, "org.freedesktop.UPower");
+    watch_owner(p, "org.freedesktop.login1");
     sd_bus_match_signal(p->system, NULL, "org.freedesktop.UPower", "/org/freedesktop/UPower",
                         "org.freedesktop.DBus.Properties", "PropertiesChanged", properties, p);
     sd_bus_match_signal(p->system, NULL, "org.freedesktop.login1", "/org/freedesktop/login1",
@@ -95,10 +130,8 @@ static void connect_system(struct owed_power *p) {
                                  "org.freedesktop.login1.Manager", "GetSession", NULL, &reply, "s", sid) >= 0) {
         const char *path;
         if (sd_bus_message_read(reply, "o", &path) >= 0) {
-            value = 0;
-            if (sd_bus_get_property_trivial(p->system, "org.freedesktop.login1", path,
-                                           "org.freedesktop.login1.Session", "LockedHint", NULL, 'b', &value) >= 0)
-                p->locked = value;
+            free(p->session);
+            p->session = strdup(path);
             sd_bus_match_signal(p->system, NULL, "org.freedesktop.login1", path,
                                 "org.freedesktop.login1.Session", "Lock", lock_signal, p);
             sd_bus_match_signal(p->system, NULL, "org.freedesktop.login1", path,
@@ -109,6 +142,7 @@ static void connect_system(struct owed_power *p) {
     }
     sd_bus_message_unref(reply);
     free(sid);
+    refresh(p);
 }
 
 struct owed_power *owed_power_new(void) {
@@ -120,6 +154,7 @@ struct owed_power *owed_power_new(void) {
 void owed_power_free(struct owed_power *p) {
     if (!p) return;
     sd_bus_unref(p->system);
+    free(p->session);
     free(p);
 }
 
