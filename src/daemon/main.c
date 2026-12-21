@@ -1344,6 +1344,14 @@ static void resync_shell(void) {
     OWE_INFO("shell background restored after a failed release");
 }
 
+/* The current source failed to load, or its battery poster failed while
+ * posters are in use. */
+static bool source_failed(void) {
+    owed_app_t *app = &g_app;
+    if (strcmp(app->fail_path, app->source_path) == 0) return true;
+    return battery_poster_active() && strcmp(app->poster_fail_path, app->source_path) == 0;
+}
+
 void owed_app_apply_policy(void) {
     owed_app_t *app = &g_app;
     char cache[PATH_MAX];
@@ -1380,7 +1388,14 @@ void owed_app_apply_policy(void) {
     }
     if (app->engine == OWE_ENGINE_SHELL && app->shell_enabled == 1) {
         /* Keep the shell's still on screen while the renderer loads behind
-         * it; check_media_ready lets the shell go after the first frame. */
+         * it; check_media_ready lets the shell go after the first frame. A
+         * source that failed has nothing to load: a renderer kept or started
+         * for it would never become ready, and the pending handoff would hold
+         * the main loop on its 5 ms poll. */
+        if (source_failed()) {
+            cancel_handoff("the new background failed");
+            return;
+        }
         if (!app->handoff_pending) {
             if (ensure_renderer() != 0) {
                 return;

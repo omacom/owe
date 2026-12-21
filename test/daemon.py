@@ -409,6 +409,42 @@ def main():
                     time.sleep(0.1)
                 check(renderer_parked, "renderer releases its media while the shell draws the still")
 
+                # A video that fails while it loads behind the shell's still
+                # leaves the shell with the still, and the daemon goes quiet:
+                # it neither starts another renderer for it nor keeps waking.
+                check(call(daemon_socket, "set", path=str(root / "bad.mp4"))["status"] == "ok",
+                      "daemon accepts a video that fails behind the shell's still")
+                deadline = time.monotonic() + 8
+                while time.monotonic() < deadline:
+                    status = call(daemon_socket, "status")
+                    if status["failed_path"].endswith("bad.mp4"):
+                        break
+                    time.sleep(0.1)
+                check(status["failed_path"].endswith("bad.mp4") and status["engine"] == "shell",
+                      "a video that fails behind the still leaves the shell engine", json.dumps(status))
+                time.sleep(0.5)
+
+                def wakeups():
+                    fields = dict(line.split(":", 1) for line in
+                                  Path(f"/proc/{daemon.pid}/status").read_text().splitlines())
+                    return (int(fields["voluntary_ctxt_switches"]) +
+                            int(fields["nonvoluntary_ctxt_switches"]))
+                before = wakeups()
+                time.sleep(1)
+                woken = wakeups() - before
+                check(woken < 50, "the daemon stays idle after a video fails behind the still",
+                      f"{woken} wakeups in one second")
+
+                check(call(daemon_socket, "set", path=str(root / "still.png"))["status"] == "ok",
+                      "daemon accepts the still again")
+                deadline = time.monotonic() + 5
+                while time.monotonic() < deadline:
+                    status = call(daemon_socket, "status")
+                    if status["source_path"].endswith("still.png") and status["engine"] == "shell":
+                        break
+                    time.sleep(0.1)
+                check(status["engine"] == "shell", "the shell keeps the still", json.dumps(status))
+
                 result = subprocess.run(cli + ["intro", "good.mp4"], env=env, cwd=root,
                                         capture_output=True, text=True, timeout=8)
                 check(result.returncode == 0, "the CLI resolves relative intro paths and detects EOF", result.stderr)
