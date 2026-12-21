@@ -88,12 +88,37 @@ static bool refresh(struct owed_power *p) {
     return changed;
 }
 
+/* Finds the session and subscribes to its lock signals. Retried when a service gains an owner, so a logind
+ * that was not answering at connect is picked up later. */
+static void watch_session(struct owed_power *p) {
+    if (p->session) return;
+    char *sid = NULL;
+    /* A systemd user service often has no session in its own cgroup. */
+    if (sd_pid_get_session(getpid(), &sid) < 0) sd_uid_get_display(getuid(), &sid);
+    if (!sid && getenv("XDG_SESSION_ID")) sid = strdup(getenv("XDG_SESSION_ID"));
+    sd_bus_message *reply = NULL;
+    const char *path;
+    if (sid && sd_bus_call_method(p->system, "org.freedesktop.login1", "/org/freedesktop/login1",
+                                 "org.freedesktop.login1.Manager", "GetSession", NULL, &reply, "s", sid) >= 0 &&
+        sd_bus_message_read(reply, "o", &path) >= 0 && (p->session = strdup(path))) {
+        sd_bus_match_signal(p->system, NULL, "org.freedesktop.login1", path,
+                            "org.freedesktop.login1.Session", "Lock", lock_signal, p);
+        sd_bus_match_signal(p->system, NULL, "org.freedesktop.login1", path,
+                            "org.freedesktop.login1.Session", "Unlock", lock_signal, p);
+        sd_bus_match_signal(p->system, NULL, "org.freedesktop.login1", path,
+                            "org.freedesktop.DBus.Properties", "PropertiesChanged", properties, p);
+    }
+    sd_bus_message_unref(reply);
+    free(sid);
+}
+
 /* A service that started late (UPower is bus-activated) or restarted sends no PropertiesChanged. */
 static int owner_changed(sd_bus_message *m, void *userdata, sd_bus_error *error) {
     const char *new_owner;
     (void)error;
-    if (sd_bus_message_read(m, "sss", NULL, NULL, &new_owner) >= 0 && *new_owner && refresh(userdata))
-        owed_app_on_policy_changed();
+    if (sd_bus_message_read(m, "sss", NULL, NULL, &new_owner) < 0 || !*new_owner) return 0;
+    watch_session(userdata);
+    if (refresh(userdata)) owed_app_on_policy_changed();
     return 0;
 }
 
@@ -121,27 +146,9 @@ static void connect_system(struct owed_power *p) {
     sd_bus_match_signal(p->system, NULL, "org.freedesktop.login1", "/org/freedesktop/login1",
                         "org.freedesktop.login1.Manager", "PrepareForSleep", sleep_signal, p);
 
-    char *sid = NULL;
-    /* A systemd user service often has no session in its own cgroup. */
-    if (sd_pid_get_session(getpid(), &sid) < 0) sd_uid_get_display(getuid(), &sid);
-    if (!sid && getenv("XDG_SESSION_ID")) sid = strdup(getenv("XDG_SESSION_ID"));
-    sd_bus_message *reply = NULL;
-    if (sid && sd_bus_call_method(p->system, "org.freedesktop.login1", "/org/freedesktop/login1",
-                                 "org.freedesktop.login1.Manager", "GetSession", NULL, &reply, "s", sid) >= 0) {
-        const char *path;
-        if (sd_bus_message_read(reply, "o", &path) >= 0) {
-            free(p->session);
-            p->session = strdup(path);
-            sd_bus_match_signal(p->system, NULL, "org.freedesktop.login1", path,
-                                "org.freedesktop.login1.Session", "Lock", lock_signal, p);
-            sd_bus_match_signal(p->system, NULL, "org.freedesktop.login1", path,
-                                "org.freedesktop.login1.Session", "Unlock", lock_signal, p);
-            sd_bus_match_signal(p->system, NULL, "org.freedesktop.login1", path,
-                                "org.freedesktop.DBus.Properties", "PropertiesChanged", properties, p);
-        }
-    }
-    sd_bus_message_unref(reply);
-    free(sid);
+    free(p->session);
+    p->session = NULL; /* its matches belonged to the previous connection */
+    watch_session(p);
     refresh(p);
 }
 
