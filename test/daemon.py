@@ -68,8 +68,11 @@ while True:
             state.update(has_transition=bool(request.get("from")), transition_busy=False,
                          transition_done=False)
             # A file that kills the decoder: the load is accepted, then the
-            # renderer dies before it is ready.
+            # renderer dies before it is ready. The second time it dies before
+            # it answers the load at all.
             crash = "crash" in request["path"]
+            if crash and (root / "commands.jsonl").read_text().count("crash.mp4") == 2:
+                os._exit(1)
             if "reject" in request["path"]:
                 reply = {"status": "error", "message": "rejected"}
             elif "slow" in request["path"]:
@@ -281,9 +284,9 @@ def main():
                 # A video that kills the renderer each time it loads is given
                 # up on after a few restarts, and the last good video comes back.
                 def loads_of(name):
-                    return [json.loads(line).get("path", "") for line in commands_path.read_text().splitlines()
-                            if json.loads(line).get("cmd") == "load" and
-                            json.loads(line).get("path", "").endswith(name)]
+                    requests = map(json.loads, commands_path.read_text().splitlines())
+                    return [request["path"] for request in requests
+                            if request["cmd"] == "load" and request["path"].endswith(name)]
                 good_loads = len(loads_of("/good.mp4"))
                 check(call(daemon_socket, "set", path=str(root / "crash.mp4"))["status"] == "ok",
                       "daemon accepts a video that crashes the renderer")

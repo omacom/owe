@@ -94,6 +94,9 @@ static bool shell_starting(void) {
 static char g_crash_source[PATH_MAX];
 static char g_crash_loaded[PATH_MAX];
 static int g_crash_count;
+/* The file last sent to the renderer, until it is ready or fails. Set before
+ * the send, so a renderer that dies before it answers counts too. */
+static char g_load_path[PATH_MAX];
 /* A death was counted and its replacement renderer has not come up yet. It
  * may come up after the start wait, through poll_late_renderer. */
 static bool g_death_pending;
@@ -115,6 +118,7 @@ static int load_if_needed(const char *path, const char *kind) {
     if (strcmp(app->loaded_path, path) == 0 && strcmp(app->loaded_kind, kind) == 0) {
         return 0;
     }
+    copy_path(g_load_path, sizeof(g_load_path), path);
     if (owed_supervisor_load(app->supervisor, path, kind,
                              strcmp(kind, "video") == 0 ? app->transition_from : NULL,
                              app->handoff_pending) != 0) {
@@ -333,6 +337,8 @@ static int switch_to_shell(void) {
     app->shell_enabled = 1;
     app->shell_resync = false;
     app->engine = OWE_ENGINE_SHELL;
+    /* Nothing replaces a renderer that died before the shell took over. */
+    g_death_pending = false;
     app->media_pending = false;
     app->media_ready = true;
     app->render_paused = -1;
@@ -1162,6 +1168,7 @@ static void media_failed(void) {
     owed_app_t *app = &g_app;
     app->media_pending = false;
     app->media_ready = false;
+    g_load_path[0] = '\0';
     bool poster = strcmp(app->loaded_kind, "still") == 0 && battery_poster_active() &&
                   strcmp(app->loaded_path, app->source_path) != 0;
     copy_path(poster ? app->poster_fail_path : app->fail_path,
@@ -1237,6 +1244,7 @@ static void check_media_ready(void) {
         app->media_pending = false;
         app->media_ready = true;
         g_crash_count = 0;
+        g_load_path[0] = '\0';
         copy_path(app->last_good_path, sizeof(app->last_good_path), app->loaded_path);
         copy_path(app->last_good_kind, sizeof(app->last_good_kind), app->loaded_kind);
         OWE_INFO("media ready: %s", app->loaded_path);
@@ -1523,6 +1531,7 @@ static void reset_after_restart(void) {
     clear_prepared_intro();
     g_app.loaded_path[0] = '\0';
     g_app.loaded_kind[0] = '\0';
+    g_load_path[0] = '\0';
     g_app.render_paused = -1;
     g_app.render_feeding = 0;
     g_app.fail_path[0] = '\0';
@@ -1538,6 +1547,7 @@ static void reset_after_restart(void) {
 
 void owed_app_on_renderer_restarted(void) {
     g_death_pending = false;
+    g_crash_count = 0;
     reset_after_restart();
     owed_app_apply_policy();
 }
@@ -1551,14 +1561,14 @@ static void note_renderer_death(void) {
         return;
     }
     g_death_pending = true;
-    if (!app->media_pending || !*app->loaded_path) {
+    if (!*g_load_path) {
         g_crash_count = 0;
     } else if (g_crash_count > 0 && strcmp(g_crash_source, app->source_path) == 0 &&
-               strcmp(g_crash_loaded, app->loaded_path) == 0) {
+               strcmp(g_crash_loaded, g_load_path) == 0) {
         g_crash_count++;
     } else {
         copy_path(g_crash_source, sizeof(g_crash_source), app->source_path);
-        copy_path(g_crash_loaded, sizeof(g_crash_loaded), app->loaded_path);
+        copy_path(g_crash_loaded, sizeof(g_crash_loaded), g_load_path);
         g_crash_count = 1;
     }
 }
@@ -1581,10 +1591,10 @@ static void on_renderer_replaced(void) {
         OWE_WARN("renderer died %d times loading %s, giving up on it",
                  RENDER_CRASH_LIMIT, g_crash_loaded);
         /* process_theme_loop puts a failed theme loop's still back. */
-        if (!*app->loop_still && *app->restore_path &&
-            strcmp(app->restore_path, g_crash_loaded) != 0 &&
-            load_if_needed(app->restore_path, app->restore_kind) == 0) {
-            OWE_INFO("recovered to %s", app->restore_path);
+        if (!*app->loop_still && *app->last_good_path &&
+            strcmp(app->last_good_path, g_crash_loaded) != 0 &&
+            load_if_needed(app->last_good_path, app->last_good_kind) == 0) {
+            OWE_INFO("recovered to %s", app->last_good_path);
             apply_playback_state();
         }
     }
@@ -1657,6 +1667,7 @@ static void set_source(const char *path, owe_media_kind_t kind) {
     /* Crashes on an earlier selection, or on the file a refresh replaces, do
      * not use up the tries of this one. */
     g_crash_count = 0;
+    g_load_path[0] = '\0';
     app->poster_fail_path[0] = '\0';
     owed_policy_recompute(app->policy);
     owed_app_apply_policy();
