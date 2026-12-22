@@ -37,7 +37,7 @@ bool owed_power_locked(struct owed_power *p) { return p && p->locked; }
 bool owed_power_sleeping(struct owed_power *p) { return p && p->sleeping; }
 bool owed_power_on_battery(struct owed_power *p) { return p && p->battery; }
 int owed_power_fd_system(struct owed_power *p) { return p ? p->fd : -1; }
-int64_t owed_power_retry_at_ms(struct owed_power *p) { return p && p->fd < 0 ? p->retry_at : 0; }
+int64_t owed_power_retry_at_ms(struct owed_power *p) { return p ? p->retry_at : 0; }
 bool owed_hypr_locked(struct owed_hypr *h) { return h && h->locked; }
 bool owed_hypr_all_monitors_off(struct owed_hypr *h) { return h && h->off; }
 bool owed_hypr_any_fullscreen(struct owed_hypr *h) { return h && h->fullscreen; }
@@ -1050,6 +1050,9 @@ int main(void) {
         power.fd = 11;
         power.battery = false;
         CHECK(daemon_poll_timeout_ms(now, 0, false, false) == -1);
+        power.retry_at = now + 350;
+        CHECK(daemon_poll_timeout_ms(now, 0, false, false) == 350);
+        power.retry_at = 0;
 
         /* Stale renderer_retry_at_ms while on a still must not spin poll(0). */
         g_app.renderer_retry_at_ms = now - 5000;
@@ -1081,6 +1084,7 @@ int main(void) {
         power.retry_at = now + 12000;
         CHECK(daemon_poll_timeout_ms(now, 0, false, false) == 12000);
         power.fd = 11;
+        power.retry_at = 0;
 
         /* Active renderer keeps the 2000 ms monitor/blocklist tick. */
         renderer.down = false;

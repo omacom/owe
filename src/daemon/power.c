@@ -1,4 +1,5 @@
 #include "power.h"
+#include <errno.h>
 #include <stdint.h>
 #include <time.h>
 #include <stdlib.h>
@@ -33,6 +34,7 @@ static int properties(sd_bus_message *m, void *userdata, sd_bus_error *error) {
             int value;
             if (sd_bus_message_enter_container(m, 'v', "b") < 0 || sd_bus_message_read(m, "b", &value) < 0) return 0;
             sd_bus_message_exit_container(m);
+            if (field == &p->on_battery) p->retry_at_ms = 0;
             changed |= *field != (bool)value;
             *field = value;
         } else {
@@ -70,19 +72,29 @@ static int64_t power_now_ms(void) {
     return (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
 }
 
+static bool read_battery(struct owed_power *p, bool initial) {
+    int value;
+    int rc = sd_bus_get_property_trivial(p->system, "org.freedesktop.UPower", "/org/freedesktop/UPower",
+                                         "org.freedesktop.UPower", "OnBattery", NULL, 'b', &value);
+    /* An existing owner can miss the first deadline without ever changing
+     * its name or power source. Retry once, then return to signal-only idle. */
+    p->retry_at_ms = initial && rc == -ETIMEDOUT ? power_now_ms() + 1000 : 0;
+    if (rc < 0 || p->on_battery == (bool)value) return false;
+    p->on_battery = value;
+    return true;
+}
+
 static void connect_system(struct owed_power *p) {
     p->retry_at_ms = power_now_ms() + 30000;
     if (sd_bus_open_system(&p->system) < 0) return;
     sd_bus_set_method_call_timeout(p->system, 500000);
     int value = 0;
-    if (sd_bus_get_property_trivial(p->system, "org.freedesktop.UPower", "/org/freedesktop/UPower",
-                                   "org.freedesktop.UPower", "OnBattery", NULL, 'b', &value) >= 0)
-        p->on_battery = value;
+    sd_bus_match_signal(p->system, NULL, "org.freedesktop.UPower", "/org/freedesktop/UPower",
+                        "org.freedesktop.DBus.Properties", "PropertiesChanged", properties, p);
+    read_battery(p, true);
     if (sd_bus_get_property_trivial(p->system, "org.freedesktop.login1", "/org/freedesktop/login1",
                                    "org.freedesktop.login1.Manager", "PreparingForSleep", NULL, 'b', &value) >= 0)
         p->sleeping = value;
-    sd_bus_match_signal(p->system, NULL, "org.freedesktop.UPower", "/org/freedesktop/UPower",
-                        "org.freedesktop.DBus.Properties", "PropertiesChanged", properties, p);
     sd_bus_match_signal(p->system, NULL, "org.freedesktop.login1", "/org/freedesktop/login1",
                         "org.freedesktop.login1.Manager", "PrepareForSleep", sleep_signal, p);
 
@@ -124,7 +136,7 @@ void owed_power_free(struct owed_power *p) {
 }
 
 int owed_power_fd_system(struct owed_power *p) { return p && p->system ? sd_bus_get_fd(p->system) : -1; }
-int64_t owed_power_retry_at_ms(struct owed_power *p) { return p && !p->system ? p->retry_at_ms : 0; }
+int64_t owed_power_retry_at_ms(struct owed_power *p) { return p ? p->retry_at_ms : 0; }
 int owed_power_poll(struct owed_power *p) {
     if (!p) return 0;
     if (!p->system && power_now_ms() >= p->retry_at_ms) {
@@ -140,6 +152,8 @@ int owed_power_poll(struct owed_power *p) {
             p->retry_at_ms = power_now_ms() + 30000;
             return -1;
         }
+        if (p->retry_at_ms && power_now_ms() >= p->retry_at_ms && read_battery(p, false))
+            owed_app_on_policy_changed();
     }
     return 0;
 }
