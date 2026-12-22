@@ -105,6 +105,10 @@ while True:
             state.update(has_transition=True, transition_busy=False, transition_done=False)
             transition_end = time.monotonic() + 0.3
         elif command == "status":
+            # Playback that fails long after it started.
+            if (root / "lose-video").exists():
+                (root / "lose-video").unlink()
+                state.update(ready=False, error="decode failed")
             if showing and not (root / "no-swap").exists():
                 state["presented"] += 1
             if intro_end and time.monotonic() >= intro_end:
@@ -333,6 +337,12 @@ def main():
                     loads += 1
                     check(loop_ready(loads), f"a refresh reloads the loop after {name} was replaced",
                           f"{road_loads()} loads, expected {loads}")
+
+                (root / "lose-video").touch()
+                check(call(daemon_socket, "refresh")["status"] == "ok", "the daemon accepts a refresh")
+                loads += 1
+                check(loop_ready(loads), "a refresh reloads a loop whose playback failed after it started",
+                      f"{road_loads()} loads, expected {loads}")
 
                 # owe refresh always rebuilds the source from the still, and
                 # the loop comes back.
