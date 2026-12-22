@@ -37,7 +37,7 @@ omarchy hook install theme-set /usr/share/owe/10-owe-sync
 
 The daemon also watches the background symlink directly.
 A still with a theme loop beside it, `loops/<stem>.mp4` next to `<stem>.<ext>`, plays the loop in its place while Hyprland's animations are on and the machine is on AC power; the symlink keeps naming the still, and turning animations off or unplugging goes back to it.
-The hook requests a refresh after the theme changes.
+The hook requests a refresh after the theme changes. A video that already plays from unchanged files keeps playing.
 
 Or build from source, as below.
 
@@ -68,7 +68,7 @@ owe always-animate on
 owe set <path>            # Update the Omarchy background symlink
 owe next                  # Cycle to next theme background
 owe current               # Show current background name
-owe refresh               # Re-read the background symlink now
+owe refresh               # Re-read the background symlink and reload it now
 owe pause                 # Pause video manually
 owe resume                # Clear manual pause
 owe always-animate on|off # Force animation regardless of policy

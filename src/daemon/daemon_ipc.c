@@ -253,8 +253,11 @@ static void handle_command(void *context, struct owe_ipc_client *c, const char *
     } else if (strcmp(cmd, "refresh") == 0) {
         char resolved[4096];
         if (owed_watch_resolve_current(resolved, sizeof(resolved)) == 0) {
-            /* A playing intro already ends on this very still. */
-            if (!owed_app_intro_still_is(resolved)) {
+            /* A playing intro already ends on this very still. The theme-set
+             * hook asks after every switch, when the new background usually
+             * plays already; "force", from owe refresh, reloads it anyway. */
+            bool force = yyjson_get_bool(yyjson_obj_get(root, "force"));
+            if (!owed_app_intro_still_is(resolved) && (force || !owed_app_background_is_current(resolved))) {
                 app->source_path[0] = '\0';
                 app->loaded_path[0] = '\0';
                 owed_app_on_background_changed(resolved);
