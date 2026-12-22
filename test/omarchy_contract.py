@@ -84,8 +84,12 @@ class Session:
         return (self.root / "daemon.log").read_text()
 
     def engine(self, name):
-        until(lambda: self.socket.exists() and call(self.socket, "status")["engine"] == name,
-              f"the {name} draws the background", self.log)
+        def drawn():
+            try:
+                return call(self.socket, "status")["engine"] == name
+            except (FileNotFoundError, ConnectionRefusedError):
+                return False  # owed is still starting
+        until(drawn, f"the {name} draws the background", self.log)
 
 
 with tempfile.TemporaryDirectory(prefix="owe-contract-") as directory, Session(directory, "intro.mp4") as session:
