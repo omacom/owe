@@ -15,6 +15,7 @@ void owe_config_defaults(owe_config_t *cfg) {
     cfg->pause_occupied_workspace = false;
     cfg->battery_poster = false;
     snprintf(cfg->battery_mode, sizeof(cfg->battery_mode), "play");
+    snprintf(cfg->loops_mode, sizeof(cfg->loops_mode), "auto");
     cfg->gif_fps = 20;
     cfg->gif_crf = 20;
     cfg->transcode_max_width = 2560;
@@ -124,6 +125,15 @@ static bool apply_value(owe_config_t *cfg, const char *section, const char *key,
         }
         if (strcmp(key, "blocklist") == 0) {
             return parse_blocklist(cfg, value);
+        }
+    } else if (strcmp(section, "loops") == 0) {
+        if (strcmp(key, "mode") == 0) {
+            if (strcmp(value, "auto") != 0 && strcmp(value, "on") != 0 &&
+                strcmp(value, "off") != 0) {
+                return false;
+            }
+            snprintf(cfg->loops_mode, sizeof(cfg->loops_mode), "%s", value);
+            return true;
         }
     } else if (strcmp(section, "transcode") == 0) {
         if (strcmp(key, "gif_fps") == 0) {
@@ -259,4 +269,17 @@ invalid:
     fclose(f);
     errno = EINVAL;
     return -1;
+}
+
+bool owe_loops_should_play(const owe_config_t *cfg, bool animations_off, bool on_battery) {
+    if (!cfg || strcmp(cfg->loops_mode, "off") == 0) {
+        return false;
+    }
+    if (animations_off) {
+        return false;
+    }
+    if (strcmp(cfg->loops_mode, "on") == 0) {
+        return true;
+    }
+    return !on_battery;
 }

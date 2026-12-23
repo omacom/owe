@@ -72,7 +72,8 @@ void owed_policy_recompute(struct owed_policy *p) {
         reason = "locked";
         goto done;
     }
-    if (app->power && owed_power_on_battery(app->power)) {
+    if (app->power && owed_power_on_battery(app->power) &&
+        !(*app->loop_still && strcmp(app->config.loops_mode, "on") == 0)) {
         bool want_poster = app->config.battery_poster ||
                            strcmp(app->config.battery_mode, "poster") == 0;
         if (want_poster) {
@@ -128,6 +129,7 @@ bool owed_policy_allows_feed(struct owed_policy *p) {
         (app->hypr && owed_hypr_all_monitors_off(app->hypr))) return false;
     if (app->always_animate) return true;
     bool battery_pause = owed_power_on_battery(app->power) &&
+                         !(*app->loop_still && strcmp(app->config.loops_mode, "on") == 0) &&
                          (app->config.battery_poster ||
                           strcmp(app->config.battery_mode, "poster") == 0 ||
                           strcmp(app->config.battery_mode, "pause") == 0);
