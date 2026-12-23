@@ -93,6 +93,9 @@ typedef struct owed_app {
     char transition_from[4096];
     bool media_pending;
     bool media_ready;
+    /* Set when a pending load waited with all screens off, so turning a screen
+     * back on grants a full fresh ready deadline. */
+    bool media_waited_off;
     int64_t media_deadline_ms;
 
     owed_async_job_t *job;

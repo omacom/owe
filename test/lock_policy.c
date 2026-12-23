@@ -964,10 +964,14 @@ int main(void) {
         process_shell_handoff();
         CHECK(g_app.handoff_pending && !*g_app.fail_path && renderer.stops == stops);
         CHECK(daemon_poll_timeout_ms(now, now, false, false) == 2000);
-        /* Once a screen is on, the video has its usual time to start. */
+        /* Once a screen is on, the video gets a full fresh deadline to start,
+         * even if the previous deadline had already expired while off. */
         hypr.off = false;
+        g_app.media_deadline_ms = now - 1;
         check_media_ready();
-        CHECK(g_app.handoff_pending && daemon_poll_timeout_ms(now, now, false, false) == 5);
+        CHECK(g_app.handoff_pending && !*g_app.fail_path);
+        CHECK(g_app.media_deadline_ms >= monotonic_ms() + MEDIA_READY_TIMEOUT_MS - 100);
+        CHECK(daemon_poll_timeout_ms(now, now, false, false) == 5);
         g_app.media_deadline_ms = now - 1;
         check_media_ready();
         CHECK(!g_app.handoff_pending && !strcmp(g_app.fail_path, "/return.mp4"));
