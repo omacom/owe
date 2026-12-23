@@ -293,13 +293,14 @@ def main():
                 check(call(daemon_socket, "config")["loops_mode"] == "auto",
                       "default loops_mode is auto")
 
-                # [loops] mode = "off" hands the loop back to its still, and
-                # mode = "on" / "auto" brings it back on reload-config.
-                config_path = root / "owe/config.toml"
-                config_path.parent.mkdir(parents=True, exist_ok=True)
-                config_path.write_text('[loops]\nmode = "off"\n')
+                # [loops] mode = "off" in loops.toml (even with no config.toml)
+                # hands the loop back to its still, and mode = "on" or removing
+                # loops.toml brings it back on reload-config.
+                loops_config = root / "owe/loops.toml"
+                loops_config.parent.mkdir(parents=True, exist_ok=True)
+                loops_config.write_text('[loops]\nmode = "off"\n')
                 check(call(daemon_socket, "reload-config")["status"] == "ok",
-                      "daemon reloads loops mode off")
+                      "daemon reloads loops mode off from loops.toml")
                 check(call(daemon_socket, "config")["loops_mode"] == "off",
                       "config reports loops_mode off")
                 still_restored = False
@@ -311,7 +312,7 @@ def main():
                     time.sleep(0.1)
                 check(still_restored, "loops mode off gives way to the still")
 
-                config_path.write_text('[loops]\nmode = "on"\n')
+                loops_config.write_text('[loops]\nmode = "on"\n')
                 check(call(daemon_socket, "reload-config")["status"] == "ok",
                       "daemon reloads loops mode on")
                 check(call(daemon_socket, "config")["loops_mode"] == "on",
@@ -325,11 +326,11 @@ def main():
                     time.sleep(0.1)
                 check(restarted_loop, "loops mode on resumes the theme loop")
 
-                config_path.write_text('[loops]\nmode = "auto"\n')
+                loops_config.unlink()
                 check(call(daemon_socket, "reload-config")["status"] == "ok",
-                      "daemon reloads loops mode auto")
+                      "daemon reloads after removing loops.toml")
                 check(call(daemon_socket, "config")["loops_mode"] == "auto",
-                      "config reports loops_mode auto")
+                      "removing loops.toml restores loops_mode auto")
 
                 # An intro still plays from a still whose loop is playing, and
                 # the loop comes back once the intro ends.

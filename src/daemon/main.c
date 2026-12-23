@@ -1757,14 +1757,14 @@ int main(int argc, char **argv) {
     g_app.running = true;
     g_app.render_paused = -1;
     owe_config_defaults(&g_app.config);
-    if (owe_config_path(config_path, sizeof(config_path)) == 0) {
-        if (owe_config_load(&g_app.config, config_path) == 0) {
+    if (owe_config_load_default(&g_app.config) == 0) {
+        if (owe_config_path(config_path, sizeof(config_path)) == 0 && access(config_path, F_OK) == 0) {
             OWE_INFO("config loaded from %s", config_path);
-        } else if (errno == ENOENT) {
-            OWE_INFO("no config at %s, using defaults", config_path);
         } else {
-            OWE_WARN("Cannot load config at %s, using defaults", config_path);
+            OWE_INFO("no config at %s, using defaults", config_path);
         }
+    } else {
+        OWE_WARN("Cannot load config, using defaults");
     }
     g_app.supervisor = owed_supervisor_new(socket_path);
     g_app.policy = owed_policy_new();

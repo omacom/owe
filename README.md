@@ -333,6 +333,7 @@ Copy `config/config.toml` to `~/.config/owe/config.toml` and run
 an existing file.
 
 The daemon uses `$XDG_CONFIG_HOME/owe/config.toml` when `XDG_CONFIG_HOME` is set.
+An optional `$XDG_CONFIG_HOME/owe/loops.toml` drop-in is loaded on top of `config.toml` when present.
 An invalid reload preserves the current configuration.
 The journal identifies the file and line of a syntax error.
 Unknown keys produce a warning.

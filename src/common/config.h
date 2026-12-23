@@ -20,4 +20,5 @@ typedef struct owe_config {
 
 void owe_config_defaults(owe_config_t *cfg);
 int owe_config_load(owe_config_t *cfg, const char *path);
+int owe_config_load_default(owe_config_t *cfg);
 bool owe_loops_should_play(const owe_config_t *cfg, bool animations_off, bool on_battery);

@@ -1,6 +1,7 @@
 #include "config.h"
 #include "strutil.h"
 #include "log.h"
+#include "xdg.h"
 
 #include <stdio.h>
 #include <ctype.h>
@@ -269,6 +270,27 @@ invalid:
     fclose(f);
     errno = EINVAL;
     return -1;
+}
+
+static int load_optional(owe_config_t *cfg, const char *path) {
+    if (owe_config_load(cfg, path) == 0) {
+        return 0;
+    }
+    return errno == ENOENT ? 0 : -1;
+}
+
+int owe_config_load_default(owe_config_t *cfg) {
+    char path[PATH_MAX];
+    owe_config_t next;
+    owe_config_defaults(&next);
+    if (owe_config_path(path, sizeof(path)) != 0 || load_optional(&next, path) != 0) {
+        return -1;
+    }
+    if (owe_loops_config_path(path, sizeof(path)) == 0 && load_optional(&next, path) != 0) {
+        return -1;
+    }
+    *cfg = next;
+    return 0;
 }
 
 bool owe_loops_should_play(const owe_config_t *cfg, bool animations_off, bool on_battery) {
