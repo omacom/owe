@@ -1243,6 +1243,47 @@ int main(void) {
         CHECK(g_app.engine == OWE_ENGINE_RENDERER && g_app.shell_enabled == -1);
         CHECK(g_app.shell_fallback && g_app.shell_verify_left == 0 && g_app.shell_retry_at_ms > monotonic_ms());
 
+        /* A video selected before verification completes can be cancelled
+         * or fail before its first frame. The shell still needs verification. */
+        g_app.shell_retry_at_ms = 0;
+        owed_app_apply_policy();
+        CHECK(g_app.shell_verify_left > 0);
+        int stops = renderer.stops;
+        set_source("/during-handoff.mp4", OWE_KIND_VIDEO);
+        CHECK(g_app.handoff_pending && g_app.shell_verify_left > 0);
+        set_source("/fallback-verify.png", OWE_KIND_STILL);
+        CHECK(renderer.stops == stops && !g_app.handoff_pending && g_app.shell_verify_left > 0);
+
+        strcpy(g_app.last_good_path, "/fallback-verify.png");
+        strcpy(g_app.last_good_kind, "still");
+        set_source("/broken-handoff.mp4", OWE_KIND_VIDEO);
+        strcpy(supervisor_reply, "{\"status\":\"ok\",\"ready\":false,\"error\":\"decode error\"}");
+        check_media_ready();
+        CHECK(renderer.stops == stops && !g_app.handoff_pending);
+        CHECK(g_app.engine == OWE_ENGINE_RENDERER && g_app.shell_enabled == -1);
+        CHECK(strcmp(g_app.loaded_path, "/fallback-verify.png") == 0);
+        strcpy(supervisor_reply, "{\"status\":\"ok\"}");
+
+        set_source("/fallback-verify.png", OWE_KIND_STILL);
+        CHECK(g_app.shell_verify_left > 0);
+        renderer.fail_load = true;
+        set_source("/rejected-handoff.mp4", OWE_KIND_VIDEO);
+        owed_app_apply_policy();
+        renderer.fail_load = false;
+        CHECK(renderer.stops == stops && !g_app.handoff_pending);
+        CHECK(g_app.engine == OWE_ENGINE_RENDERER && g_app.shell_enabled == -1);
+
+        set_source("/fallback-verify.png", OWE_KIND_STILL);
+        CHECK(g_app.shell_verify_left > 0);
+        set_source("/ready-handoff.mp4", OWE_KIND_VIDEO);
+        strcpy(supervisor_reply, "{\"status\":\"ok\",\"ready\":true,\"path\":\"/ready-handoff.mp4\",\"kind\":\"video\"}");
+        check_media_ready();
+        CHECK(renderer.stops == stops && !g_app.handoff_pending && g_app.shell_verify_left == 0);
+        CHECK(g_app.engine == OWE_ENGINE_RENDERER && g_app.shell_enabled == 0);
+        strcpy(supervisor_reply, "{\"status\":\"ok\"}");
+        strcpy(g_app.source_path, "/fallback-verify.png");
+        strcpy(g_app.source_kind, "still");
+
         /* Ordinary non-fallback handoff via setSuspended skips verification. */
         shell_plugin_used_enable = false;
         g_app.shell_fallback = false;

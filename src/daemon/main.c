@@ -413,7 +413,14 @@ static int switch_to_renderer(bool still) {
     return 0;
 }
 
-/* The shell keeps its still: stop the renderer that was loading behind it. */
+static void keep_fallback_renderer(owed_app_t *app) {
+    app->engine = OWE_ENGINE_RENDERER;
+    app->shell_enabled = -1;
+    app->shell_fallback = true;
+    app->shell_verify_left = 0;
+}
+
+/* Stop the renderer only when the shell has taken over the still. */
 static void cancel_handoff(const char *reason) {
     owed_app_t *app = &g_app;
     if (!app->handoff_pending) {
@@ -423,6 +430,11 @@ static void cancel_handoff(const char *reason) {
     app->media_pending = false;
     app->loaded_path[0] = '\0';
     app->loaded_kind[0] = '\0';
+    if (app->shell_verify_left > 0) {
+        keep_fallback_renderer(app);
+        OWE_INFO("renderer handoff cancelled (%s), keeping the fallback renderer", reason);
+        return;
+    }
     if (owed_render_is_alive(app->supervisor)) {
         owed_supervisor_stop(app->supervisor);
     }
@@ -496,9 +508,7 @@ static void process_shell_handoff(void) {
                         return;
                     }
                     OWE_WARN("shell handoff verification failed, keeping the renderer for the still");
-                    app->shell_fallback = true;
-                    app->shell_enabled = -1;
-                    app->engine = OWE_ENGINE_RENDERER;
+                    keep_fallback_renderer(app);
                     app->shell_retry_at_ms = monotonic_ms() + 30000;
                     return;
                 }
@@ -1199,9 +1209,8 @@ static void media_failed(void) {
     }
     OWE_WARN("media did not start: %s", app->source_path);
     if (app->handoff_pending) {
-        /* The shell never let go of its still, so nothing needs restoring. */
         cancel_handoff("media did not start");
-        return;
+        if (app->engine == OWE_ENGINE_SHELL) return;
     }
     /* process_theme_loop puts a failed theme loop's still back. */
     if (*app->loop_still) {
@@ -1422,13 +1431,18 @@ void owed_app_apply_policy(void) {
             resync_shell();
             return;
         }
-    } else {
+    } else if (app->shell_verify_left == 0) {
         app->shell_fallback = false;
-        app->shell_verify_left = 0;
     }
     if (app->engine == OWE_ENGINE_SHELL && app->shell_enabled == 1) {
         /* Keep the shell's still on screen while the renderer loads behind
          * it; check_media_ready lets the shell go after the first frame. */
+        if (app->shell_verify_left > 0 &&
+            (strcmp(app->fail_path, app->source_path) == 0 ||
+             strcmp(app->poster_fail_path, app->source_path) == 0)) {
+            cancel_handoff("media did not start");
+            return;
+        }
         if (!app->handoff_pending) {
             if (ensure_renderer() != 0) {
                 return;
@@ -1437,7 +1451,6 @@ void owed_app_apply_policy(void) {
             /* The delayed park only covers the shell taking the still over.
              * This renderer is now loading the video that replaces it. */
             app->shell_stop_at_ms = 0;
-            app->shell_verify_left = 0;
             OWE_INFO("renderer loading behind the shell's still");
         }
     } else if (app->engine != OWE_ENGINE_RENDERER || (!shell_engine && app->shell_enabled != 0)) {
