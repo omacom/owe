@@ -804,7 +804,7 @@ int owed_app_start_intro(const char *path, bool from_still, bool hold) {
     bool prepared;
     bool login;
     bool shell_has_still;
-    if (!path || !*path || !app->supervisor || app->intro_active) {
+    if (!path || !*path || !app->supervisor || app->intro_active || app->shell_verify_left > 0) {
         return -1;
     }
     owed_app_refresh_monitors_if_idle();

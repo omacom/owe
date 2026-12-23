@@ -1193,6 +1193,9 @@ int main(void) {
             CHECK(g_app.shell_verify_left == verify_left && g_app.shell_stop_at_ms == stop_at);
             CHECK(g_app.renderer_warm_until_ms == 0 && !g_app.intro_prepared);
             CHECK(supervisor_last[0] == '\0');
+            CHECK(owed_app_start_intro(intro, false, false) == -1);
+            CHECK(renderer.stops == stops && supervisor_last[0] == '\0');
+            CHECK(g_app.shell_verify_left == verify_left && g_app.shell_stop_at_ms == stop_at);
             renderer.late_ready = true;
             poll_late_renderer();
             CHECK(g_app.renderer_warm_until_ms == 0);
