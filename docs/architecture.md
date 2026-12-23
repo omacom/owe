@@ -203,6 +203,8 @@ state transitions. A video load reply means the renderer accepted the
 request, so the daemon polls the renderer status until the first frame
 presents. While the shell's still waits for that frame, it polls every 16 ms. A video that fails to decode, or that never presents a frame
 within five seconds, falls back to the last media that proved it plays.
+The renderer draws nothing while every screen is off, so those five seconds start
+once one is on again, and until then only the 2 second tick wakes the daemon.
 The renderer child is reaped on `SIGCHLD` and restarted with the current
 media when it dies. Only the daemon restart path spawns a replacement;
 individual IPC sends fail if the child has exited, preserving state recovery.

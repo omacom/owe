@@ -94,6 +94,11 @@ static void copy_path(char *dst, size_t size, const char *src) {
     dst[len] = '\0';
 }
 
+static int64_t media_deadline(const char *kind) {
+    return monotonic_ms() +
+           (strcmp(kind, "still") == 0 ? OWE_STILL_TIMEOUT_MS : MEDIA_READY_TIMEOUT_MS);
+}
+
 static int load_if_needed(const char *path, const char *kind) {
     owed_app_t *app = &g_app;
     if (!path || !*path || !kind || !*kind) {
@@ -127,8 +132,7 @@ static int load_if_needed(const char *path, const char *kind) {
     copy_path(app->loaded_kind, sizeof(app->loaded_kind), kind);
     app->media_ready = false;
     app->media_pending = true;
-    app->media_deadline_ms = monotonic_ms() +
-                            (strcmp(kind, "still") == 0 ? OWE_STILL_TIMEOUT_MS : MEDIA_READY_TIMEOUT_MS);
+    app->media_deadline_ms = media_deadline(kind);
     return 0;
 }
 
@@ -208,7 +212,7 @@ bool owed_app_renderer_expected(void) {
 
 static bool need_periodic_tick(void) {
     return (g_app.hypr && owed_hypr_event_fd(g_app.hypr) < 0) ||
-           g_app.engine == OWE_ENGINE_RENDERER ||
+           g_app.engine == OWE_ENGINE_RENDERER || g_app.handoff_pending ||
            owed_render_is_alive(g_app.supervisor);
 }
 
@@ -239,9 +243,12 @@ static void clamp_deadline(int *timeout_ms, int64_t now, int64_t deadline) {
 static int daemon_poll_timeout_ms(int64_t now, int64_t tick_ms, bool have_job,
                                   bool have_ipc_clients) {
     int timeout = -1;
+    /* No first frame comes while every screen is off. The tick notices when
+     * one is back on. */
+    bool screens_off = owed_hypr_all_monitors_off(g_app.hypr);
     if ((g_app.intro_active && (g_app.intro_phase == OWE_INTRO_PREPARING ||
                                 (!g_app.intro_shown && !g_app.intro_renderer_lost))) ||
-        g_app.handoff_pending || g_app.transition_release_pending ||
+        (g_app.handoff_pending && !screens_off) || g_app.transition_release_pending ||
         owed_supervisor_starting(g_app.supervisor)) {
         if (g_app.intro_active && g_app.intro_handoff_retry_at_ms > now &&
             !g_app.handoff_pending && !g_app.transition_release_pending &&
@@ -251,7 +258,7 @@ static int daemon_poll_timeout_ms(int64_t now, int64_t tick_ms, bool have_job,
         }
         return 5;
     }
-    if (have_job || g_app.media_pending || g_app.intro_active) {
+    if (have_job || (g_app.media_pending && !screens_off) || g_app.intro_active) {
         return 200;
     }
     if (need_periodic_tick()) {
@@ -486,7 +493,11 @@ static void process_shell_handoff(void) {
         bool login_waiting = app->login_intro_until_ms && app->engine == OWE_ENGINE_NONE;
         app->renderer_warm_until_ms = 0;
         clear_prepared_intro();
-        if (app->engine == OWE_ENGINE_SHELL || login_waiting) owed_supervisor_stop(app->supervisor);
+        /* A renderer that is loading a video behind the shell's still is not
+         * warm any more: the handoff keeps or stops it. */
+        if ((app->engine == OWE_ENGINE_SHELL && !app->handoff_pending) || login_waiting) {
+            owed_supervisor_stop(app->supervisor);
+        }
     }
 }
 
@@ -1180,7 +1191,11 @@ static void check_media_ready(void) {
     if ((app->engine != OWE_ENGINE_RENDERER && !app->handoff_pending) || !app->media_pending) {
         return;
     }
-    if (monotonic_ms() >= app->media_deadline_ms) {
+    /* The renderer draws nothing while every screen is off, so the wait for
+     * its first frame starts over until one is on. */
+    if (owed_hypr_all_monitors_off(app->hypr)) {
+        app->media_deadline_ms = media_deadline(app->loaded_kind);
+    } else if (monotonic_ms() >= app->media_deadline_ms) {
         media_failed();
         return;
     }
