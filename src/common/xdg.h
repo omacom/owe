@@ -13,6 +13,7 @@ int owe_socket_path_daemon(char *buf, size_t len);
 int owe_socket_path_feed(char *buf, size_t len);
 int owe_socket_path_sibling(const char *socket_path, const char *name, char *buf, size_t len);
 int owe_config_path(char *buf, size_t len);
+int owe_loops_config_path(char *buf, size_t len);
 int owe_transcode_cache_dir(char *buf, size_t len);
 int owe_omarchy_background_link(char *buf, size_t len);
 /* The theme loop beside a still: dir/<stem>.<ext> plays dir/loops/<stem>.mp4
