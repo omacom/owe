@@ -569,6 +569,12 @@ int main(void) {
         verify(owe_mpv_ready(app.mpv) && !owe_mpv_eof(app.mpv) && wrapped && highest < 3.05 &&
                owe_mpv_loop_copies(app.mpv) > 1,
                "a looping video at a path with ; % and , plays as copies and wraps inside one copy");
+
+        /* mpv expands its window title once per frame. The default title
+         * reads the file name, so it would process the whole EDL each time. */
+        char *option = mpv_get_property_string(app.mpv->handle, "title");
+        verify(option && !strstr(option, "${"), "mpv's window title has no property to expand per frame");
+        mpv_free(option);
         unlink(odd);
 
         /* Across a copy boundary the last frame (green) goes straight to the

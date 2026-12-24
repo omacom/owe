@@ -333,6 +333,10 @@ struct owe_mpv *owe_mpv_new(struct owe_wayland *wl) {
     set_opt(m->handle, "load-stats-overlay", "no");
     set_opt(m->handle, "ytdl", "no");
     set_opt(m->handle, "idle", "yes");
+    /* mpv expands the window title once per frame, even with no window. The
+     * default title reads the file name, and a loop's file name is an EDL of
+     * LOOP_COPIES paths: tens of kilobytes to copy and unescape each time. */
+    set_opt(m->handle, "title", "owe");
     /* Wallpapers loop a local file. No backward cache, small forward cache,
      * and a small decoder frame pool cut resident memory with no visual cost. */
     set_opt(m->handle, "demuxer-max-bytes", "32MiB");
