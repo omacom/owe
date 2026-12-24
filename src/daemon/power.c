@@ -12,7 +12,7 @@
 
 struct owed_power {
     sd_bus *system;
-    char *session;
+    sd_bus_slot *session_signals;
     int64_t retry_at_ms;
     bool on_battery;
     bool locked;
@@ -46,11 +46,16 @@ static int properties(sd_bus_message *m, void *userdata, sd_bus_error *error) {
     return 0;
 }
 
-static int lock_signal(sd_bus_message *m, void *userdata, sd_bus_error *error) {
+static int session_signal(sd_bus_message *m, void *userdata, sd_bus_error *error) {
     struct owed_power *p = userdata;
-    (void)error;
-    /* login1 session signals have no arguments. */
-    p->locked = !strcmp(sd_bus_message_get_member(m), "Lock");
+    if (sd_bus_message_is_signal(m, "org.freedesktop.DBus.Properties", "PropertiesChanged"))
+        return properties(m, userdata, error);
+    if (sd_bus_message_is_signal(m, "org.freedesktop.login1.Session", "Lock"))
+        p->locked = true;
+    else if (sd_bus_message_is_signal(m, "org.freedesktop.login1.Session", "Unlock"))
+        p->locked = false;
+    else
+        return 0;
     owed_app_on_policy_changed();
     return 0;
 }
@@ -77,21 +82,14 @@ static bool get_property(struct owed_power *p, const char *service, const char *
     return true;
 }
 
-static bool refresh(struct owed_power *p) {
-    bool changed = get_property(p, "org.freedesktop.UPower", "/org/freedesktop/UPower", "org.freedesktop.UPower",
-                                "OnBattery", &p->on_battery);
-    changed |= get_property(p, "org.freedesktop.login1", "/org/freedesktop/login1", "org.freedesktop.login1.Manager",
-                            "PreparingForSleep", &p->sleeping);
-    if (p->session)
-        changed |= get_property(p, "org.freedesktop.login1", p->session, "org.freedesktop.login1.Session",
-                                "LockedHint", &p->locked);
-    return changed;
+static bool refresh_battery(struct owed_power *p) {
+    return get_property(p, "org.freedesktop.UPower", "/org/freedesktop/UPower",
+                        "org.freedesktop.UPower", "OnBattery", &p->on_battery);
 }
 
-/* Finds the session and subscribes to its lock signals. Retried when a service gains an owner, so a logind
- * that was not answering at connect is picked up later. */
-static void watch_session(struct owed_power *p) {
-    if (p->session) return;
+static bool refresh_logind(struct owed_power *p) {
+    bool changed = get_property(p, "org.freedesktop.login1", "/org/freedesktop/login1",
+                                "org.freedesktop.login1.Manager", "PreparingForSleep", &p->sleeping);
     char *sid = NULL;
     /* A systemd user service often has no session in its own cgroup. */
     if (sd_pid_get_session(getpid(), &sid) < 0) sd_uid_get_display(getuid(), &sid);
@@ -100,25 +98,29 @@ static void watch_session(struct owed_power *p) {
     const char *path;
     if (sid && sd_bus_call_method(p->system, "org.freedesktop.login1", "/org/freedesktop/login1",
                                  "org.freedesktop.login1.Manager", "GetSession", NULL, &reply, "s", sid) >= 0 &&
-        sd_bus_message_read(reply, "o", &path) >= 0 && (p->session = strdup(path))) {
-        sd_bus_match_signal(p->system, NULL, "org.freedesktop.login1", path,
-                            "org.freedesktop.login1.Session", "Lock", lock_signal, p);
-        sd_bus_match_signal(p->system, NULL, "org.freedesktop.login1", path,
-                            "org.freedesktop.login1.Session", "Unlock", lock_signal, p);
-        sd_bus_match_signal(p->system, NULL, "org.freedesktop.login1", path,
-                            "org.freedesktop.DBus.Properties", "PropertiesChanged", properties, p);
+        sd_bus_message_read(reply, "o", &path) > 0) {
+        sd_bus_slot *slot = NULL;
+        if (sd_bus_match_signal(p->system, &slot, "org.freedesktop.login1", path, NULL, NULL,
+                                session_signal, p) >= 0) {
+            sd_bus_slot_unref(p->session_signals);
+            p->session_signals = slot;
+        }
+        changed |= get_property(p, "org.freedesktop.login1", path, "org.freedesktop.login1.Session",
+                                "LockedHint", &p->locked);
     }
     sd_bus_message_unref(reply);
     free(sid);
+    return changed;
 }
 
-/* A service that started late (UPower is bus-activated) or restarted sends no PropertiesChanged. */
+/* A new owner may already have set its properties without emitting a change signal. */
 static int owner_changed(sd_bus_message *m, void *userdata, sd_bus_error *error) {
-    const char *new_owner;
+    struct owed_power *p = userdata;
+    const char *name, *new_owner;
     (void)error;
-    if (sd_bus_message_read(m, "sss", NULL, NULL, &new_owner) < 0 || !*new_owner) return 0;
-    watch_session(userdata);
-    if (refresh(userdata)) owed_app_on_policy_changed();
+    if (sd_bus_message_read(m, "sss", &name, NULL, &new_owner) <= 0 || !*new_owner) return 0;
+    bool changed = !strcmp(name, "org.freedesktop.UPower") ? refresh_battery(p) : refresh_logind(p);
+    if (changed) owed_app_on_policy_changed();
     return 0;
 }
 
@@ -146,10 +148,8 @@ static void connect_system(struct owed_power *p) {
     sd_bus_match_signal(p->system, NULL, "org.freedesktop.login1", "/org/freedesktop/login1",
                         "org.freedesktop.login1.Manager", "PrepareForSleep", sleep_signal, p);
 
-    free(p->session);
-    p->session = NULL; /* its matches belonged to the previous connection */
-    watch_session(p);
-    refresh(p);
+    refresh_battery(p);
+    refresh_logind(p);
 }
 
 struct owed_power *owed_power_new(void) {
@@ -160,8 +160,8 @@ struct owed_power *owed_power_new(void) {
 
 void owed_power_free(struct owed_power *p) {
     if (!p) return;
+    sd_bus_slot_unref(p->session_signals);
     sd_bus_unref(p->system);
-    free(p->session);
     free(p);
 }
 
@@ -178,6 +178,7 @@ int owed_power_poll(struct owed_power *p) {
         while ((rc = sd_bus_process(p->system, NULL)) > 0) {}
         if (rc < 0) {
             OWE_WARN("system bus disconnected; retrying in 30 seconds");
+            p->session_signals = sd_bus_slot_unref(p->session_signals);
             p->system = sd_bus_close_unref(p->system);
             p->retry_at_ms = power_now_ms() + 30000;
             return -1;
