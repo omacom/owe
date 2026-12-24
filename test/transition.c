@@ -246,6 +246,27 @@ static void verify(bool condition, const char *description) {
     if (!condition) failures++;
 }
 
+static void verify_mixed_snapshot(int expected_w, int expected_h, const char *description) {
+    char path[256], line[1024], magic[3];
+    int w, h, max;
+    int saved_w = outputs[1].buffer_w, saved_h = outputs[1].buffer_h;
+    snprintf(path, sizeof(path), "%s/mixed.ppm", root);
+    snprintf(line, sizeof(line), "{\"cmd\":\"snapshot\",\"path\":\"%s\"}", path);
+
+    /* Pair a portrait output with the landscape one to get square bounds. */
+    outputs[1].buffer_w = 72;
+    outputs[1].buffer_h = 128;
+    command(line);
+    outputs[1].buffer_w = saved_w;
+    outputs[1].buffer_h = saved_h;
+
+    FILE *file = fopen(path, "rb");
+    CHECK(file && fscanf(file, "%2s %d %d %d", magic, &w, &h, &max) == 4);
+    fclose(file);
+    verify(strcmp(magic, "P6") == 0 && w == expected_w && h == expected_h && max == 255, description);
+    unlink(path);
+}
+
 static void make_media(void) {
     char path[256], log[2048];
     snprintf(path, sizeof(path), "%s/red.png", root);
@@ -674,20 +695,7 @@ int main(void) {
                "a snapshot never overwrites an existing file");
         unlink(snapshot);
 
-        /* Mixed-orientation outputs give square max bounds (128x128); the
-         * snapshot must still keep the 128x72 video's aspect ratio. */
-        int saved_w = outputs[1].buffer_w, saved_h = outputs[1].buffer_h;
-        outputs[1].buffer_w = 72;
-        outputs[1].buffer_h = 128;
-        command(line);
-        outputs[1].buffer_w = saved_w;
-        outputs[1].buffer_h = saved_h;
-        file = fopen(snapshot, "rb");
-        CHECK(file && fscanf(file, "%2s %d %d %d", magic, &w, &h, &max) == 4);
-        fclose(file);
-        verify(strcmp(magic, "P6") == 0 && w == 128 && h == 72 && max == 255,
-               "mixed-orientation outputs keep the video aspect ratio in outgoing snapshots");
-        unlink(snapshot);
+        verify_mixed_snapshot(128, 72, "mixed-orientation outputs keep the video aspect ratio in outgoing snapshots");
     }
     await_eof();
     verify(owe_mpv_eof(app.mpv), "a prepared intro plays once rather than looping");
@@ -713,26 +721,11 @@ int main(void) {
             printf("SKIP: rotated video snapshot check (ffmpeg could not tag rotation: %s)\n", log);
             fflush(stdout);
         } else {
-            char snapshot[256], magic[3];
-            int w = 0, h = 0, max = 0;
             command("{\"cmd\":\"fade\",\"ms\":0}");
             snprintf(line, sizeof(line), "{\"cmd\":\"load\",\"path\":\"%s\",\"kind\":\"video\"}", rotated);
             command(line);
             await_video();
-            int saved_w = outputs[1].buffer_w, saved_h = outputs[1].buffer_h;
-            outputs[1].buffer_w = 72;
-            outputs[1].buffer_h = 128;
-            snprintf(snapshot, sizeof(snapshot), "%s/rotated.ppm", root);
-            snprintf(line, sizeof(line), "{\"cmd\":\"snapshot\",\"path\":\"%s\"}", snapshot);
-            command(line);
-            outputs[1].buffer_w = saved_w;
-            outputs[1].buffer_h = saved_h;
-            FILE *file = fopen(snapshot, "rb");
-            CHECK(file && fscanf(file, "%2s %d %d %d", magic, &w, &h, &max) == 4);
-            fclose(file);
-            verify(strcmp(magic, "P6") == 0 && w == 72 && h == 128 && max == 255,
-                   "a 90-degree rotated landscape video snapshots at portrait dimensions");
-            unlink(snapshot);
+            verify_mixed_snapshot(72, 128, "a 90-degree rotated landscape video snapshots at portrait dimensions");
             unlink(rotated);
             command("{\"cmd\":\"park\"}");
         }

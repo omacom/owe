@@ -325,7 +325,7 @@ static void handle_intro_finish(struct owe_ipc_client *c, yyjson_val *root) {
  * preserving the video's display aspect ratio (matching still.c).
  * Mixed-orientation outputs produce square max bounds, which would make mpv
  * crop the frame before cover-scaling crops it again. */
-void owe_snapshot_size(int video_w, int video_h, int max_w, int max_h, int *out_w, int *out_h) {
+static void owe_snapshot_size(int video_w, int video_h, int max_w, int max_h, int *out_w, int *out_h) {
     int w = max_w;
     int h = max_h;
     if (video_w > 0 && video_h > 0 && max_w > 0 && max_h > 0) {
@@ -333,15 +333,9 @@ void owe_snapshot_size(int video_w, int video_h, int max_w, int max_h, int *out_
             w = video_w;
             h = video_h;
         } else if ((int64_t)max_w * video_h >= (int64_t)max_h * video_w) {
-            w = max_w;
             h = (int)(((int64_t)max_w * video_h + video_w / 2) / video_w);
-            if (h < 1) h = 1;
-            if (h > video_h) h = video_h;
         } else {
-            h = max_h;
             w = (int)(((int64_t)max_h * video_w + video_h / 2) / video_h);
-            if (w < 1) w = 1;
-            if (w > video_w) w = video_w;
         }
     }
     if (out_w) *out_w = w;
