@@ -161,6 +161,18 @@ with tempfile.TemporaryDirectory(prefix="owe-contract-") as directory, Session(d
     check(result.returncode != 0, "owe render fails when the renderer refuses", result.stdout)
     print("render-status and snapshot: ok")
 
+    # The background loops switch writes this file, then asks owed to read it.
+    for mode in ("off", "on"):
+        (session.root / "owe/loops.toml").write_text(f'[loops]\nmode = "{mode}"\n')
+        result = session.cli("reload-config")
+        check(result.returncode == 0, "owe reload-config succeeds", result.stdout + result.stderr)
+        check(call(session.socket, "config")["loops_mode"] == mode, f"owe reload-config turns loops {mode}")
+    (session.root / "owe/loops.toml").unlink()
+    result = session.cli("reload-config")
+    check(result.returncode == 0 and call(session.socket, "config")["loops_mode"] == "auto",
+          "owe reload-config without loops.toml goes back to auto", result.stdout + result.stderr)
+    print("background loops: ok")
+
 # With owed stopped, every call the shell makes has to fail rather than hang.
 for args in (["status"], ["warm"], ["render-status"], ["render", '{"cmd":"status"}']):
     with tempfile.TemporaryDirectory(prefix="owe-contract-") as directory:
