@@ -321,6 +321,32 @@ static void handle_intro_finish(struct owe_ipc_client *c, yyjson_val *root) {
     send_ok(c, NULL);
 }
 
+/* Fit a video snapshot within the output bounds while preserving the video's
+ * display aspect ratio. Mixed-orientation outputs produce square max bounds,
+ * which would make mpv crop the frame before cover-scaling crops it again. */
+void owe_snapshot_size(int video_w, int video_h, int max_w, int max_h, int *out_w, int *out_h) {
+    int w = max_w;
+    int h = max_h;
+    if (video_w > 0 && video_h > 0 && max_w > 0 && max_h > 0) {
+        if (video_w <= max_w && video_h <= max_h) {
+            w = video_w;
+            h = video_h;
+        } else if ((int64_t)max_w * video_h <= (int64_t)max_h * video_w) {
+            w = max_w;
+            h = (int)(((int64_t)max_w * video_h + video_w / 2) / video_w);
+            if (h < 1) h = 1;
+            if (h > max_h) h = max_h;
+        } else {
+            h = max_h;
+            w = (int)(((int64_t)max_h * video_w + video_h / 2) / video_h);
+            if (w < 1) w = 1;
+            if (w > max_w) w = max_w;
+        }
+    }
+    if (out_w) *out_w = w;
+    if (out_h) *out_h = h;
+}
+
 static void handle_command(void *context, struct owe_ipc_client *c, const char *line) {
     struct owe_render_ipc *ipc = context;
     owe_app_t *app = owe_app_get();
@@ -345,11 +371,13 @@ static void handle_command(void *context, struct owe_ipc_client *c, const char *
     } else if (strcmp(cmd, "snapshot") == 0) {
         yyjson_val *vpath = yyjson_obj_get(root, "path");
         const char *path = yyjson_get_str(vpath);
-        int w = 0, h = 0;
+        int max_w = 0, max_h = 0, vw = 0, vh = 0, w = 0, h = 0;
         if (app && !app->preparing && !app->feeding && owe_mpv_ready(app->mpv) &&
             !owe_still_has_image(app->still) && !owe_still_has_image(app->transition) &&
             owe_json_path(vpath) && path[0] == '/') {
-            owe_wayland_outputs_max_size(app->wl, &w, &h);
+            owe_wayland_outputs_max_size(app->wl, &max_w, &max_h);
+            owe_mpv_video_size(app->mpv, &vw, &vh);
+            owe_snapshot_size(vw, vh, max_w, max_h, &w, &h);
             if (owe_mpv_snapshot(app->mpv, path, w, h) == 0) send_ok(c, NULL);
             else send_err(c, "snapshot failed");
         } else send_err(c, "no exposed video frame");

@@ -673,6 +673,21 @@ int main(void) {
         verify(owe_mpv_snapshot(app.mpv, snapshot, 128, 72) != 0,
                "a snapshot never overwrites an existing file");
         unlink(snapshot);
+
+        /* Mixed-orientation outputs give square max bounds (128x128); the
+         * snapshot must still keep the 128x72 video's aspect ratio. */
+        int saved_w = outputs[1].buffer_w, saved_h = outputs[1].buffer_h;
+        outputs[1].buffer_w = 72;
+        outputs[1].buffer_h = 128;
+        command(line);
+        outputs[1].buffer_w = saved_w;
+        outputs[1].buffer_h = saved_h;
+        file = fopen(snapshot, "rb");
+        CHECK(file && fscanf(file, "%2s %d %d %d", magic, &w, &h, &max) == 4);
+        fclose(file);
+        verify(strcmp(magic, "P6") == 0 && w == 128 && h == 72 && max == 255,
+               "mixed-orientation outputs keep the video aspect ratio in outgoing snapshots");
+        unlink(snapshot);
     }
     await_eof();
     verify(owe_mpv_eof(app.mpv), "a prepared intro plays once rather than looping");

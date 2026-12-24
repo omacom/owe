@@ -39,7 +39,65 @@ int owe_still_start(struct owe_still *still, const char *path, int w, int h) {
     (void)still; (void)path; reload_width = w; reload_height = h; return 0;
 }
 
+static void test_snapshot_size(void) {
+    int w = 0, h = 0;
+
+    /* Mixed-orientation 3840x2160 + 2160x3840 outputs yield square 3840x3840 max bounds.
+     * A 2560x1708 video fits natively without upscaling or square cropping. */
+    owe_snapshot_size(2560, 1708, 3840, 3840, &w, &h);
+    CHECK(w == 2560 && h == 1708);
+
+    /* Mixed-orientation 2560x1440 + 1440x2560 outputs downscale 4K video proportionally. */
+    owe_snapshot_size(3840, 2160, 2560, 2560, &w, &h);
+    CHECK(w == 2560 && h == 1440);
+    owe_snapshot_size(2160, 3840, 2560, 2560, &w, &h);
+    CHECK(w == 1440 && h == 2560);
+
+    /* Landscape and portrait videos larger than single-output bounds preserve aspect ratio. */
+    owe_snapshot_size(3840, 2160, 1920, 1080, &w, &h);
+    CHECK(w == 1920 && h == 1080);
+    owe_snapshot_size(5120, 1440, 1920, 1080, &w, &h);
+    CHECK(w == 1920 && h == 540);
+    owe_snapshot_size(1080, 1920, 1920, 1080, &w, &h);
+    CHECK(w == 608 && h == 1080);
+
+    /* Single-output matching aspect ratio stays unchanged and never upscales. */
+    owe_snapshot_size(1920, 1080, 1920, 1080, &w, &h);
+    CHECK(w == 1920 && h == 1080);
+    owe_snapshot_size(1280, 720, 1920, 1080, &w, &h);
+    CHECK(w == 1280 && h == 720);
+
+    /* Extreme aspect ratios clamp to at least 1 pixel on the shorter axis. */
+    owe_snapshot_size(10000, 1, 100, 100, &w, &h);
+    CHECK(w == 100 && h == 1);
+    owe_snapshot_size(1, 10000, 100, 100, &w, &h);
+    CHECK(w == 1 && h == 100);
+
+    /* Unknown video dimensions fall back to the output bounds. */
+    owe_snapshot_size(0, 0, 3840, 2160, &w, &h);
+    CHECK(w == 3840 && h == 2160);
+    owe_snapshot_size(0, 1080, 1920, 1080, &w, &h);
+    CHECK(w == 1920 && h == 1080);
+    owe_snapshot_size(1920, 0, 1920, 1080, &w, &h);
+    CHECK(w == 1920 && h == 1080);
+    owe_snapshot_size(-1, 1080, 1920, 1080, &w, &h);
+    CHECK(w == 1920 && h == 1080);
+
+    /* Invalid output bounds pass through so callers reject them cleanly. */
+    owe_snapshot_size(2560, 1708, 0, 0, &w, &h);
+    CHECK(w == 0 && h == 0);
+
+    /* Null output pointers are ignored cleanly. */
+    w = 0;
+    h = 0;
+    owe_snapshot_size(2560, 1708, 3840, 3840, &w, NULL);
+    owe_snapshot_size(2560, 1708, 3840, 3840, NULL, &h);
+    CHECK(w == 2560 && h == 1708);
+}
+
 int main(void) {
+    test_snapshot_size();
+    puts("snapshot sizing preserves video aspect ratio");
     struct owe_mpv mpv = {.muted = true};
     struct owe_still still = {0};
     struct owe_feed feed = {.active = true};

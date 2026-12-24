@@ -13,3 +13,4 @@ int owe_render_ipc_pollfds(struct owe_render_ipc *ipc, struct pollfd *fds);
 void owe_render_ipc_poll_still(struct owe_render_ipc *ipc);
 /* False when an in-flight decode or resource failure requires a later retry. */
 bool owe_render_ipc_reload_still(struct owe_render_ipc *ipc);
+void owe_snapshot_size(int video_w, int video_h, int max_w, int max_h, int *out_w, int *out_h);
