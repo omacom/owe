@@ -853,6 +853,43 @@ def main():
                       "cached video has cover-cropped even H.264 0-B-frame dimensions",
                       json.dumps(s0))
 
+                # Omarchy removes the old theme before it moves the link. The
+                # video on screen outlives its source without a failed load.
+                gone = big_mp4.rename(root / "gone.mp4")
+                failures = (root / "daemon.log").read_text().count("using original")
+                for command in ("pause", "resume"):
+                    check(call(daemon_socket, command)["status"] == "ok", f"{command} works without the source")
+                time.sleep(0.5)
+                st = call(daemon_socket, "status")
+                check(st["loaded_path"] == cached_loaded and st["media_ready"] and not st["failed_path"] and
+                      (root / "daemon.log").read_text().count("using original") == failures,
+                      "a removed source leaves its downscaled copy playing", json.dumps(st))
+                gone.rename(big_mp4)
+
+                # Copying the same video to a new path with new timestamps (as a
+                # theme switch does) hits the existing downscaled cache entry.
+                copied_mp4 = root / "big-copy.mp4"
+                shutil.copyfile(big_mp4, copied_mp4)
+                os.utime(copied_mp4, (1000, 1000))
+                transcodes_before = (root / "daemon.log").read_text().count("video downscale check started")
+                check(call(daemon_socket, "set", path=str(copied_mp4))["status"] == "ok",
+                      "daemon accepts copied oversized video")
+                deadline = time.monotonic() + 10
+                copy_hit = False
+                while time.monotonic() < deadline:
+                    st = call(daemon_socket, "status")
+                    if st.get("media_ready") and st.get("source_path") == str(copied_mp4) and \
+                       st.get("loaded_path") == cached_loaded:
+                        copy_hit = True
+                        break
+                    time.sleep(0.1)
+                check(copy_hit and
+                      (root / "daemon.log").read_text().count("video downscale check started") == transcodes_before,
+                      "copied video hits existing downscaled cache without re-transcoding",
+                      json.dumps(call(daemon_socket, "status")))
+                check(call(daemon_socket, "set", path=str(big_mp4))["status"] == "ok",
+                      "restore original oversized video before cap check")
+
                 # Raising the cap past the source resolution swaps back to the original.
                 cfg_path.write_text("[transcode]\nvideo_downscale = true\nvideo_crf = 18\n"
                                     "video_max_width = 1920\nvideo_max_height = 1080\n")

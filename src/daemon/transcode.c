@@ -43,11 +43,14 @@ struct owed_async_job {
     int max_h;
 };
 
+#define FNV_BASIS UINT64_C(1469598103934665603)
+#define FNV_PRIME UINT64_C(1099511628211)
+
 static uint64_t fnv1a(const char *s) {
-    uint64_t h = UINT64_C(1469598103934665603);
+    uint64_t h = FNV_BASIS;
     while (*s) {
         h ^= (uint64_t)(unsigned char)*s++;
-        h *= UINT64_C(1099511628211);
+        h *= FNV_PRIME;
     }
     return h;
 }
@@ -190,23 +193,71 @@ static int gif_cache_path(const char *gif_path, int fps, int crf, int max_w, int
     return snprintf(out, out_len, "%s/%016" PRIx64 ".mp4", dir, fnv1a(key)) < (int)out_len ? 0 : -1;
 }
 
+static ssize_t pread_chunk(int fd, unsigned char *buf, size_t len, off_t offset) {
+    size_t got = 0;
+    while (got < len) {
+        ssize_t n = pread(fd, buf + got, len - got, offset + (off_t)got);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (n == 0) break;
+        got += (size_t)n;
+    }
+    return (ssize_t)got;
+}
+
+/* Names a video by its size and samples from its start, middle, and end. A
+ * theme switch copies the theme's files again, so a path and its times would
+ * name the same clip anew on every switch and convert it again. An MP4 keeps
+ * its index of frame sizes at the start or the end, so another encode differs
+ * there. */
+static int video_content_id(const char *path, long long *size, uint64_t *id) {
+    unsigned char buf[65536];
+    struct stat st;
+    uint64_t h = FNV_BASIS;
+    int rc = -1;
+    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    if (fd < 0) {
+        return -1;
+    }
+    if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode)) {
+        off_t last = st.st_size > (off_t)sizeof(buf) ? st.st_size - (off_t)sizeof(buf) : 0;
+        off_t at[] = {0, last / 2, last};
+        rc = 0;
+        for (size_t i = 0; i < sizeof(at) / sizeof(at[0]) && rc == 0; i++) {
+            ssize_t n = pread_chunk(fd, buf, sizeof(buf), at[i]);
+            if (n < 0) {
+                rc = -1;
+                break;
+            }
+            for (ssize_t j = 0; j < n; j++) {
+                h = (h ^ buf[j]) * FNV_PRIME;
+            }
+        }
+        *size = (long long)st.st_size;
+        *id = h;
+    }
+    close(fd);
+    return rc;
+}
+
 static int video_cache_path(const char *video_path, int crf, int max_w, int max_h, char *out,
                             unsigned long out_len) {
     char dir[PATH_MAX];
-    char key[PATH_MAX + 256];
-    struct stat st;
+    char key[256];
+    long long size;
+    uint64_t id;
     if (owe_transcode_cache_dir(dir, sizeof(dir)) != 0) {
         return -1;
     }
     if (owe_mkdir_p(dir) != 0) {
         return -1;
     }
-    if (stat(video_path, &st) != 0) {
+    if (video_content_id(video_path, &size, &id) != 0) {
         return -1;
     }
-    snprintf(key, sizeof(key), "video-v1|%s|%lld|%lld|%lld|%lld|%lld|%d|%d|%d", video_path,
-             (long long)st.st_size, (long long)st.st_mtim.tv_sec, (long long)st.st_mtim.tv_nsec,
-             (long long)st.st_ctim.tv_sec, (long long)st.st_ctim.tv_nsec, crf, max_w, max_h);
+    snprintf(key, sizeof(key), "video-v2|%lld|%016" PRIx64 "|%d|%d|%d", size, id, crf, max_w, max_h);
     return snprintf(out, out_len, "%s/video-%016" PRIx64 ".mp4", dir, fnv1a(key)) < (int)out_len ? 0 : -1;
 }
 

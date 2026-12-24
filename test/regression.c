@@ -378,6 +378,44 @@ static void test_video_downscale(void) {
     CHECK(owed_transcode_video_path(input, 18, 2560, 1600, p2, sizeof(p2)) == 0);
     CHECK(owed_transcode_video_path(input, 20, 1920, 1080, p3, sizeof(p3)) == 0);
     CHECK(strcmp(p1, p2) != 0 && strcmp(p1, p3) != 0 && strcmp(p2, p3) != 0);
+    /* A theme switch copies the same clip again, which must find the same
+     * entry. Another clip of the same size at that path must not. */
+    struct timespec old[2] = {{.tv_sec = 1000}, {.tv_sec = 1000}};
+    put("copy.mp4", "video-bytes");
+    path_for(input, sizeof(input), "copy.mp4");
+    CHECK(utimensat(AT_FDCWD, input, old, 0) == 0);
+    CHECK(owed_transcode_video_path(input, 18, 1920, 1080, p2, sizeof(p2)) == 0);
+    CHECK(strcmp(p1, p2) == 0);
+    put("copy.mp4", "video-bytez");
+    CHECK(owed_transcode_video_path(input, 18, 1920, 1080, p2, sizeof(p2)) == 0);
+    CHECK(strcmp(p1, p2) != 0);
+    unlink(input);
+    CHECK(owed_transcode_video_path(input, 18, 1920, 1080, p2, sizeof(p2)) != 0);
+    /* Large clips sample start, middle, and end windows independently. */
+    {
+        char big1[PATH_MAX], big2[PATH_MAX], kp1[PATH_MAX], kp2[PATH_MAX];
+        size_t big_sz = 262144;
+        unsigned char *blob = calloc(1, big_sz);
+        CHECK(blob);
+        path_for(big1, sizeof(big1), "big1.mp4");
+        path_for(big2, sizeof(big2), "big2.mp4");
+        FILE *bf = fopen(big1, "wb");
+        CHECK(bf && fwrite(blob, 1, big_sz, bf) == big_sz && fclose(bf) == 0);
+        CHECK(owed_transcode_video_path(big1, 18, 1920, 1080, kp1, sizeof(kp1)) == 0);
+        size_t offsets[] = {0, big_sz / 2, big_sz - 1};
+        for (size_t oi = 0; oi < 3; oi++) {
+            blob[offsets[oi]] = 0x5a;
+            bf = fopen(big2, "wb");
+            CHECK(bf && fwrite(blob, 1, big_sz, bf) == big_sz && fclose(bf) == 0);
+            CHECK(owed_transcode_video_path(big2, 18, 1920, 1080, kp2, sizeof(kp2)) == 0);
+            CHECK(strcmp(kp1, kp2) != 0);
+            blob[offsets[oi]] = 0;
+        }
+        unlink(big1);
+        unlink(big2);
+        free(blob);
+    }
+    path_for(input, sizeof(input), "loop.mp4");
 
     /* Fake ffprobe stub in bin/ to test async video cancellation and failures
      * deterministically alongside fake-ffmpeg. */

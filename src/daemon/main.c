@@ -1605,9 +1605,16 @@ void owed_app_apply_policy(void) {
         int cap_w = 0, cap_h = 0;
         video_target_cap(&cap_w, &cap_h);
         if (cap_w > 0 && cap_h > 0) {
-            if (owed_transcode_video_path(app->source_path, app->config.video_crf, cap_w, cap_h,
-                                          cache, sizeof(cache)) == 0 &&
-                owed_transcode_file_ready(cache)) {
+            bool keyed = owed_transcode_video_path(app->source_path, app->config.video_crf, cap_w, cap_h,
+                                                   cache, sizeof(cache)) == 0;
+            if (!keyed && strcmp(app->loaded_kind, "video") == 0 && access(app->source_path, F_OK) != 0) {
+                /* A theme switch removes the old theme's files before it moves
+                 * the link. Keep the video on screen until the link names the
+                 * next background. */
+                apply_playback_state();
+                return;
+            }
+            if (keyed && owed_transcode_file_ready(cache)) {
                 snprintf(video, sizeof(video), "%s", cache);
             } else if (!is_video_checked(app->source_path, cap_w, cap_h)) {
                 app->job = owed_async_video(app->source_path, app->config.video_crf, cap_w, cap_h);
