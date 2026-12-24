@@ -697,6 +697,38 @@ int main(void) {
     verify(!owe_mpv_has_video(app.mpv) && !owe_still_has_image(app.still) && outputs[0].swaps == swaps,
            "parking unloads decoded media without presenting black");
 
+    /* A 90-degree rotated landscape clip (128x72 coded) must snapshot at its
+     * post-rotation portrait dimensions (72x128) on mixed-orientation outputs. */
+    {
+        char src[256], rotated[256], snapshot[256], log[2048], magic[3];
+        int w = 0, h = 0, max = 0;
+        snprintf(src, sizeof(src), "%s/blue.mp4", root);
+        snprintf(rotated, sizeof(rotated), "%s/rotated.mp4", root);
+        char *rot_cmd[] = {"ffmpeg", "-v", "error", "-display_rotation", "90",
+                           "-i", src, "-c", "copy", rotated, NULL};
+        CHECK(owe_spawn_capture("ffmpeg", rot_cmd, log, sizeof(log), 10000) == 0);
+        command("{\"cmd\":\"fade\",\"ms\":0}");
+        snprintf(line, sizeof(line), "{\"cmd\":\"load\",\"path\":\"%s\",\"kind\":\"video\"}", rotated);
+        command(line);
+        await_video();
+        int saved_w = outputs[1].buffer_w, saved_h = outputs[1].buffer_h;
+        outputs[1].buffer_w = 72;
+        outputs[1].buffer_h = 128;
+        snprintf(snapshot, sizeof(snapshot), "%s/rotated.ppm", root);
+        snprintf(line, sizeof(line), "{\"cmd\":\"snapshot\",\"path\":\"%s\"}", snapshot);
+        command(line);
+        outputs[1].buffer_w = saved_w;
+        outputs[1].buffer_h = saved_h;
+        FILE *file = fopen(snapshot, "rb");
+        CHECK(file && fscanf(file, "%2s %d %d %d", magic, &w, &h, &max) == 4);
+        fclose(file);
+        verify(strcmp(magic, "P6") == 0 && w == 72 && h == 128 && max == 255,
+               "a 90-degree rotated landscape video snapshots at portrait dimensions");
+        unlink(snapshot);
+        unlink(rotated);
+        command("{\"cmd\":\"park\"}");
+    }
+
     /* A fading still lets the compositor blend it. After the fade, the still
      * has no transparent pixel, so each output marks its surface opaque. */
     command("{\"cmd\":\"fade\",\"ms\":250}");

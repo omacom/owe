@@ -47,31 +47,32 @@ static void test_snapshot_size(void) {
     owe_snapshot_size(2560, 1708, 3840, 3840, &w, &h);
     CHECK(w == 2560 && h == 1708);
 
-    /* Mixed-orientation 2560x1440 + 1440x2560 outputs downscale 4K video proportionally. */
+    /* Cover-crop sizing keeps native dimensions when either axis is <= max bounds,
+     * and downscales proportionally only when both axes exceed the bounds. */
     owe_snapshot_size(3840, 2160, 2560, 2560, &w, &h);
-    CHECK(w == 2560 && h == 1440);
+    CHECK(w == 3840 && h == 2160);
     owe_snapshot_size(2160, 3840, 2560, 2560, &w, &h);
-    CHECK(w == 1440 && h == 2560);
+    CHECK(w == 2160 && h == 3840);
+    owe_snapshot_size(7680, 4320, 2560, 2560, &w, &h);
+    CHECK(w == 4551 && h == 2560);
+    owe_snapshot_size(4320, 7680, 2560, 2560, &w, &h);
+    CHECK(w == 2560 && h == 4551);
 
-    /* Landscape and portrait videos larger than single-output bounds preserve aspect ratio. */
+    /* Single-output bounds downscale for cover crop without losing cover resolution. */
+    owe_snapshot_size(5120, 1440, 1920, 1080, &w, &h);
+    CHECK(w == 3840 && h == 1080);
     owe_snapshot_size(3840, 2160, 1920, 1080, &w, &h);
     CHECK(w == 1920 && h == 1080);
-    owe_snapshot_size(5120, 1440, 1920, 1080, &w, &h);
-    CHECK(w == 1920 && h == 540);
     owe_snapshot_size(1080, 1920, 1920, 1080, &w, &h);
-    CHECK(w == 608 && h == 1080);
+    CHECK(w == 1080 && h == 1920);
+    owe_snapshot_size(2160, 3840, 1920, 1080, &w, &h);
+    CHECK(w == 1920 && h == 3413);
 
     /* Single-output matching aspect ratio stays unchanged and never upscales. */
     owe_snapshot_size(1920, 1080, 1920, 1080, &w, &h);
     CHECK(w == 1920 && h == 1080);
     owe_snapshot_size(1280, 720, 1920, 1080, &w, &h);
     CHECK(w == 1280 && h == 720);
-
-    /* Extreme aspect ratios clamp to at least 1 pixel on the shorter axis. */
-    owe_snapshot_size(10000, 1, 100, 100, &w, &h);
-    CHECK(w == 100 && h == 1);
-    owe_snapshot_size(1, 10000, 100, 100, &w, &h);
-    CHECK(w == 1 && h == 100);
 
     /* Unknown video dimensions fall back to the output bounds. */
     owe_snapshot_size(0, 0, 3840, 2160, &w, &h);
@@ -86,6 +87,8 @@ static void test_snapshot_size(void) {
     /* Invalid output bounds pass through so callers reject them cleanly. */
     owe_snapshot_size(2560, 1708, 0, 0, &w, &h);
     CHECK(w == 0 && h == 0);
+    owe_snapshot_size(2560, 1708, 1920, 0, &w, &h);
+    CHECK(w == 1920 && h == 0);
 
     /* Null output pointers are ignored cleanly. */
     w = 0;
