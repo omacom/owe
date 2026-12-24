@@ -11,8 +11,7 @@ It adds no Omarchy-side hooks and edits no packaged file.
 - Hook: `theme-set.d/10-owe-sync` installed through
   `omarchy hook install theme-set`. It receives the theme slug in `$1`
   and sends `{"cmd":"refresh"}` to the daemon. It does no heavy work.
-  The daemon ignores it while the linked background already plays from files
-  that were not replaced. `owe refresh` adds `"force":true` and always reloads.
+  The daemon keeps a healthy background playing when its files are unchanged. `owe refresh` adds `"force":true` to reload unchanged files too. Either form leaves an intro playing if the symlink still names the intro's own still.
 - Shell config: `owed` controls `omarchy.background` in `shell.json` at
   runtime through `omarchy-shell shell setPluginEnabled`. It disables the
   plugin while a video or GIF plays, and enables it while a still shows.

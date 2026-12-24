@@ -193,7 +193,7 @@ static void usage(const char *argv0) {
             "  set <path>              Update the Omarchy background symlink\n"
             "  next                    Cycle to next theme background\n"
             "  current                 Show current background name\n"
-            "  refresh                 Re-read the background symlink and reload it now\n"
+            "  refresh                 Force a background reload\n"
             "\n"
             "Playback:\n"
             "  pause                   Pause video manually\n"

@@ -68,7 +68,7 @@ owe always-animate on
 owe set <path>            # Update the Omarchy background symlink
 owe next                  # Cycle to next theme background
 owe current               # Show current background name
-owe refresh               # Re-read the background symlink and reload it now
+owe refresh               # Force a background reload
 owe pause                 # Pause video manually
 owe resume                # Clear manual pause
 owe always-animate on|off # Force animation regardless of policy
@@ -122,7 +122,7 @@ Commands:
   battery, lock, and renderer liveness.
 - `{"cmd":"config"}` — effective config values.
 - `{"cmd":"set","path":"/abs/file"}` validates a local file and atomically updates the Omarchy background symlink.
-- `{"cmd":"refresh"}` — re-resolve the symlink and load now. While an intro plays, a refresh that names the intro's own still file leaves it playing.
+- `{"cmd":"refresh"}` — re-resolve the symlink and reload when the background changed or playback needs recovery. Add `"force":true` to reload an unchanged background. Either form leaves an intro playing if the symlink still names the intro's own still.
 - `{"cmd":"pause"}` — set manual pause.
 - `{"cmd":"resume"}` — clear manual pause.
 - `{"cmd":"idle-pause"}` — set idle pause. It does not clear a manual pause.
