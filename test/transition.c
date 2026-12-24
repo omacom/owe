@@ -910,6 +910,107 @@ int main(void) {
                strcmp(app.current_path, intro_clip) == 0,
                "a corrupt chained loop still finishes the intro and reports next_failed");
 
+        /* Internal source chapters in an intro MP4 or MKV must not trigger an
+         * early switch to the loop (even when the loop also has a chapter at 0
+         * or fails to decode any frames). */
+        {
+            char intro_meta[256], loop_meta[256], intro_ch_mp4[256], intro_ch_mkv[256], loop_ch_mp4[256];
+            snprintf(intro_meta, sizeof(intro_meta), "%s/intro-chapters.txt", root);
+            snprintf(loop_meta, sizeof(loop_meta), "%s/loop-chapters.txt", root);
+            snprintf(intro_ch_mp4, sizeof(intro_ch_mp4), "%s/intro-chapters.mp4", root);
+            snprintf(intro_ch_mkv, sizeof(intro_ch_mkv), "%s/intro-chapters.mkv", root);
+            snprintf(loop_ch_mp4, sizeof(loop_ch_mp4), "%s/loop-chapters.mp4", root);
+            FILE *mf = fopen(intro_meta, "wb");
+            CHECK(mf);
+            fputs(";FFMETADATA1\n"
+                  "[CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=200\ntitle=Start\n"
+                  "[CHAPTER]\nTIMEBASE=1/1000\nSTART=200\nEND=400\ntitle=Mid\n"
+                  "[CHAPTER]\nTIMEBASE=1/1000\nSTART=400\nEND=500\ntitle=End\n",
+                  mf);
+            CHECK(fclose(mf) == 0);
+            mf = fopen(loop_meta, "wb");
+            CHECK(mf);
+            fputs(";FFMETADATA1\n"
+                  "[CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=250\ntitle=Loop Start\n"
+                  "[CHAPTER]\nTIMEBASE=1/1000\nSTART=250\nEND=500\ntitle=Loop Mid\n",
+                  mf);
+            CHECK(fclose(mf) == 0);
+
+            char *mk_ch_mp4[] = {
+                "ffmpeg", "-v", "error", "-f", "lavfi", "-i",
+                "color=red:s=128x72:r=10:d=0.4[a];color=green:s=128x72:r=10:d=0.1[b];[a][b]concat=n=2",
+                "-f", "ffmetadata", "-i", intro_meta, "-map", "0:v", "-map_chapters", "1",
+                "-c:v", "libx264", "-threads", "1", "-pix_fmt", "yuv420p", intro_ch_mp4, NULL
+            };
+            char *mk_ch_mkv[] = {
+                "ffmpeg", "-v", "error", "-f", "lavfi", "-i",
+                "color=red:s=128x72:r=10:d=0.4[a];color=green:s=128x72:r=10:d=0.1[b];[a][b]concat=n=2",
+                "-f", "ffmetadata", "-i", intro_meta, "-map", "0:v", "-map_chapters", "1",
+                "-c:v", "libx264", "-threads", "1", "-pix_fmt", "yuv420p", intro_ch_mkv, NULL
+            };
+            char *mk_loop_ch[] = {
+                "ffmpeg", "-v", "error", "-f", "lavfi", "-i",
+                "color=blue:s=128x72:r=10:d=0.1[a];color=yellow:s=128x72:r=10:d=0.4[b];[a][b]concat=n=2",
+                "-f", "ffmetadata", "-i", loop_meta, "-map", "0:v", "-map_chapters", "1",
+                "-c:v", "libx264", "-threads", "1", "-pix_fmt", "yuv420p", loop_ch_mp4, NULL
+            };
+            CHECK(owe_spawn_capture("ffmpeg", mk_ch_mp4, log, sizeof(log), 10000) == 0);
+            CHECK(owe_spawn_capture("ffmpeg", mk_ch_mkv, log, sizeof(log), 10000) == 0);
+            CHECK(owe_spawn_capture("ffmpeg", mk_loop_ch, log, sizeof(log), 10000) == 0);
+
+            const char *chapter_intros[] = {intro_ch_mp4, intro_ch_mkv};
+            const char *chapter_labels[] = {
+                "an MP4 intro with internal chapters hands off only when the loop segment begins",
+                "an MKV intro with internal chapters hands off only when the loop segment begins",
+            };
+            for (int ci = 0; ci < 2; ci++) {
+                snprintf(line, sizeof(line),
+                         "{\"cmd\":\"load\",\"path\":\"%s\",\"kind\":\"video\",\"once\":true,\"mute\":true,\"next\":\"%s\"}",
+                         chapter_intros[ci], loop_ch_mp4);
+                command(line);
+                await_video();
+                bool early_handoff = false;
+                bool saw_mid_chapter_as_intro = false;
+                bool handed_off = false;
+                int64_t ch_deadline = now_ms() + 8000;
+                while (now_ms() < ch_deadline) {
+                    tick();
+                    unsigned char r = samples[0][0], g = samples[0][1], b = samples[0][2];
+                    bool is_intro_color = (r > 150 && g < 100 && b < 100) ||
+                                          (g > 80 && r < 100 && b < 100);
+                    if (app.intro && app.mpv->loop_chapter > 1 &&
+                        app.mpv->chapter >= 1 && app.mpv->chapter < app.mpv->loop_chapter) {
+                        saw_mid_chapter_as_intro = true;
+                    }
+                    if (!app.intro && is_intro_color) early_handoff = true;
+                    if (!app.intro && strcmp(app.current_path, loop_ch_mp4) == 0 &&
+                        ((b > 150 && r < 100 && g < 100) || (r > 150 && g > 150 && b < 100))) {
+                        handed_off = true;
+                        break;
+                    }
+                }
+                verify(handed_off && !early_handoff && saw_mid_chapter_as_intro &&
+                       app.mpv->loop_chapter > 1 && !owe_mpv_eof(app.mpv) &&
+                       owe_mpv_time_pos(app.mpv) >= 0.0 && owe_mpv_time_pos(app.mpv) < 0.6,
+                       chapter_labels[ci]);
+            }
+
+            snprintf(line, sizeof(line),
+                     "{\"cmd\":\"load\",\"path\":\"%s\",\"kind\":\"video\",\"once\":true,\"mute\":true,\"next\":\"%s\"}",
+                     intro_ch_mp4, corrupt_loop);
+            command(line);
+            await_eof();
+            verify(owe_mpv_eof(app.mpv) && owe_mpv_next_failed(app.mpv) && app.intro &&
+                   app.mpv->loop_chapter > 1 && strcmp(app.current_path, intro_ch_mp4) == 0,
+                   "an intro with internal chapters and a corrupt loop still reports next_failed");
+
+            unlink(intro_meta);
+            unlink(loop_meta);
+            unlink(intro_ch_mp4);
+            unlink(intro_ch_mkv);
+            unlink(loop_ch_mp4);
+        }
+
         /* An unreadable optional next loop never rejects the intro load. */
         snprintf(line, sizeof(line),
                  "{\"cmd\":\"load\",\"path\":\"%s\",\"kind\":\"video\",\"once\":true,\"mute\":true,\"next\":\"/no-such-owe-loop.mp4\"}",

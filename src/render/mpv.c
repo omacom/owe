@@ -1,11 +1,14 @@
 #include "mpv.h"
 
 #include <fcntl.h>
+#include <inttypes.h>
 #include <limits.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/random.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <epoxy/gl.h>
@@ -33,12 +36,16 @@ struct owe_mpv {
     double copy_length;
     /* Optional theme loop chained seamlessly after a one-shot intro via EDL. */
     char next_path[4096];
+    char loop_chapter_tag[64];
     double intro_length;
     bool intro_chained;
     bool intro_loop_chapter;
     bool intro_handed_off;
     bool next_failed;
     int64_t playlist_pos;
+    int64_t chapter;
+    int64_t loop_chapter;
+    uint64_t chain_seq;
     bool has_video;
     bool paused;
     bool pause_known;
@@ -286,6 +293,8 @@ struct owe_mpv *owe_mpv_new(struct owe_wayland *wl) {
         return NULL;
     }
     m->wl = wl;
+    m->chapter = -1;
+    m->loop_chapter = -1;
     gl_params.get_proc_address_ctx = m;
     vendor = (const char *)glGetString(GL_VENDOR);
     renderer = (const char *)glGetString(GL_RENDERER);
@@ -402,8 +411,9 @@ struct owe_mpv *owe_mpv_new(struct owe_wayland *wl) {
     mpv_observe_property(m->handle, 3, "dheight", MPV_FORMAT_INT64);
     mpv_observe_property(m->handle, 4, "hwdec-current", MPV_FORMAT_STRING);
     mpv_observe_property(m->handle, 5, "video-out-params/rotate", MPV_FORMAT_INT64);
-    mpv_observe_property(m->handle, 6, "chapter", MPV_FORMAT_INT64);
-    mpv_observe_property(m->handle, 7, "playlist-pos", MPV_FORMAT_INT64);
+    mpv_observe_property(m->handle, 6, "chapter-list", MPV_FORMAT_NODE);
+    mpv_observe_property(m->handle, 7, "chapter", MPV_FORMAT_INT64);
+    mpv_observe_property(m->handle, 8, "playlist-pos", MPV_FORMAT_INT64);
     OWE_INFO("libmpv ready");
     return m;
 }
@@ -514,18 +524,26 @@ static double loop_copy_length(const char *path) {
 }
 
 static char *loop_edl(const char *path, int *copies) {
+    static const char prefix[] = "edl://!no_chapters;";
+    size_t prefix_len = sizeof(prefix) - 1;
     size_t len = strlen(path);
     char entry[32];
     int head = snprintf(entry, sizeof(entry), "%%%zu%%", len);
-    size_t per = (size_t)head + len + 1;
+    size_t per;
     int n = LOOP_COPIES;
     char *edl;
     char *p;
-    if ((size_t)n * per + 7 > LOOP_EDL_MAX) n = (int)((LOOP_EDL_MAX - 7) / per);
+    if (head <= 0) return NULL;
+    per = (size_t)head + len + 1;
+    if (prefix_len >= LOOP_EDL_MAX) return NULL;
+    if ((size_t)n * per + prefix_len > LOOP_EDL_MAX) {
+        n = (int)((LOOP_EDL_MAX - prefix_len) / per);
+    }
     if (n < 2) return NULL;
-    edl = malloc((size_t)n * per + 8);
+    edl = malloc(prefix_len + (size_t)n * per + 1);
     if (!edl) return NULL;
-    p = edl + sprintf(edl, "edl://");
+    memcpy(edl, prefix, prefix_len);
+    p = edl + prefix_len;
     for (int i = 0; i < n; i++) {
         memcpy(p, entry, (size_t)head);
         p += head;
@@ -537,29 +555,48 @@ static char *loop_edl(const char *path, int *copies) {
     return edl;
 }
 
-static char *chained_loop_edl(const char *intro, const char *loop, int *copies) {
+static void make_loop_chapter_tag(struct owe_mpv *m, char *buf, size_t size) {
+    uint64_t rnd = 0;
+    if (getrandom(&rnd, sizeof(rnd), 0) != (ssize_t)sizeof(rnd)) {
+        struct timespec ts = {0};
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        rnd = ((uint64_t)ts.tv_sec << 32) ^ (uint64_t)ts.tv_nsec ^ (uintptr_t)m;
+    }
+    m->chain_seq++;
+    snprintf(buf, size, "owe-loop-%" PRIu64 "-%016" PRIx64, m->chain_seq, rnd);
+}
+
+static char *chained_loop_edl(const char *intro, const char *loop, const char *loop_tag, int *copies) {
+    static const char prefix[] = "edl://";
+    static const char title_key[] = ",title=";
+    size_t prefix_len = sizeof(prefix) - 1;
+    size_t title_key_len = sizeof(title_key) - 1;
     size_t ilen = strlen(intro);
     size_t llen = strlen(loop);
+    size_t tag_len = strlen(loop_tag);
     char ihead_buf[32];
     char lhead_buf[32];
     int ihead = snprintf(ihead_buf, sizeof(ihead_buf), "%%%zu%%", ilen);
     int lhead = snprintf(lhead_buf, sizeof(lhead_buf), "%%%zu%%", llen);
     size_t intro_bytes;
+    size_t title_bytes;
     size_t per;
     int n = LOOP_COPIES;
     char *edl;
     char *p;
-    if (ihead <= 0 || lhead <= 0) return NULL;
+    if (ihead <= 0 || lhead <= 0 || tag_len == 0) return NULL;
     intro_bytes = (size_t)ihead + ilen + 1;
+    title_bytes = title_key_len + tag_len;
     per = (size_t)lhead + llen + 1;
-    if (intro_bytes + 7 >= LOOP_EDL_MAX) return NULL;
-    if ((size_t)n * per + intro_bytes + 7 > LOOP_EDL_MAX) {
-        n = (int)((LOOP_EDL_MAX - 7 - intro_bytes) / per);
+    if (prefix_len + intro_bytes + title_bytes >= LOOP_EDL_MAX) return NULL;
+    if (prefix_len + intro_bytes + title_bytes + (size_t)n * per > LOOP_EDL_MAX) {
+        n = (int)((LOOP_EDL_MAX - prefix_len - intro_bytes - title_bytes) / per);
     }
     if (n < 1) return NULL;
-    edl = malloc(intro_bytes + (size_t)n * per + 8);
+    edl = malloc(prefix_len + intro_bytes + title_bytes + (size_t)n * per + 1);
     if (!edl) return NULL;
-    p = edl + sprintf(edl, "edl://");
+    memcpy(edl, prefix, prefix_len);
+    p = edl + prefix_len;
     memcpy(p, ihead_buf, (size_t)ihead);
     p += ihead;
     memcpy(p, intro, ilen);
@@ -570,6 +607,12 @@ static char *chained_loop_edl(const char *intro, const char *loop, int *copies) 
         p += lhead;
         memcpy(p, loop, llen);
         p += llen;
+        if (i == 0) {
+            memcpy(p, title_key, title_key_len);
+            p += title_key_len;
+            memcpy(p, loop_tag, tag_len);
+            p += tag_len;
+        }
         *p++ = i + 1 < n ? ';' : '\0';
     }
     *copies = n;
@@ -578,12 +621,15 @@ static char *chained_loop_edl(const char *intro, const char *loop, int *copies) 
 
 static void clear_chained_state(struct owe_mpv *m) {
     m->next_path[0] = '\0';
+    m->loop_chapter_tag[0] = '\0';
     m->intro_length = 0.0;
     m->intro_chained = false;
     m->intro_loop_chapter = false;
     m->intro_handed_off = false;
     m->next_failed = false;
     m->playlist_pos = 0;
+    m->chapter = -1;
+    m->loop_chapter = -1;
 }
 
 static void drain_mpv_events(struct owe_mpv *m, bool *resized_out);
@@ -634,6 +680,7 @@ int owe_mpv_load(struct owe_mpv *m, const char *path, bool loop) {
 int owe_mpv_load_chained(struct owe_mpv *m, const char *path, const char *next_loop) {
     double intro_len;
     double loop_len;
+    char loop_tag[sizeof(m->loop_chapter_tag)];
     char *chained = NULL;
     char *pure_loop = NULL;
     int copies = 0;
@@ -650,7 +697,8 @@ int owe_mpv_load_chained(struct owe_mpv *m, const char *path, const char *next_l
     if (intro_len <= 0.0 || loop_len <= 0.0) {
         return owe_mpv_load(m, path, false);
     }
-    chained = chained_loop_edl(path, next_loop, &copies);
+    make_loop_chapter_tag(m, loop_tag, sizeof(loop_tag));
+    chained = chained_loop_edl(path, next_loop, loop_tag, &copies);
     pure_loop = loop_edl(next_loop, &pure_copies);
     if (!chained || !pure_loop) {
         free(chained);
@@ -680,6 +728,7 @@ int owe_mpv_load_chained(struct owe_mpv *m, const char *path, const char *next_l
     }
     snprintf(m->path, sizeof(m->path), "%s", path);
     snprintf(m->next_path, sizeof(m->next_path), "%s", next_loop);
+    snprintf(m->loop_chapter_tag, sizeof(m->loop_chapter_tag), "%s", loop_tag);
     OWE_INFO("Intro chained into %d copies of %.3f s loop", copies, loop_len);
     m->repeats = copies;
     m->copy_length = loop_len;
@@ -812,6 +861,48 @@ int owe_mpv_fd(struct owe_mpv *m) {
     return m ? m->wakeup_pipe[0] : -1;
 }
 
+/* mpv copies source chapters from the intro into the EDL timeline before the
+ * first loop segment's implicit chapter. Find the loop segment's exact chapter
+ * index via its unique per-load title tag so internal intro chapters cannot
+ * trigger early handoff. */
+static int64_t find_tagged_chapter(const mpv_node *list, const char *tag, double *time_out) {
+    if (!list || list->format != MPV_FORMAT_NODE_ARRAY || !list->u.list || !list->u.list->values ||
+        !tag || !*tag) {
+        return -1;
+    }
+    for (int i = 1; i < list->u.list->num; i++) {
+        const mpv_node *entry = &list->u.list->values[i];
+        const char *title = NULL;
+        double time = -1.0;
+        if (entry->format != MPV_FORMAT_NODE_MAP || !entry->u.list ||
+            !entry->u.list->keys || !entry->u.list->values) {
+            continue;
+        }
+        for (int j = 0; j < entry->u.list->num; j++) {
+            const char *key = entry->u.list->keys[j];
+            const mpv_node *val = &entry->u.list->values[j];
+            if (!key) continue;
+            if (strcmp(key, "title") == 0 && val->format == MPV_FORMAT_STRING) {
+                title = val->u.string;
+            } else if (strcmp(key, "time") == 0 && val->format == MPV_FORMAT_DOUBLE) {
+                time = val->u.double_;
+            }
+        }
+        if (title && strcmp(title, tag) == 0) {
+            if (time_out && time > 0.0) *time_out = time;
+            return i;
+        }
+    }
+    return -1;
+}
+
+static void update_intro_loop_chapter(struct owe_mpv *m) {
+    if (m->intro_chained && m->file_loaded && !m->intro_handed_off &&
+        m->playlist_pos == 0 && m->loop_chapter >= 1 && m->chapter >= m->loop_chapter) {
+        m->intro_loop_chapter = true;
+    }
+}
+
 static void drain_mpv_events(struct owe_mpv *m, bool *resized_out) {
     bool resized = false;
     for (;;) {
@@ -835,9 +926,15 @@ static void drain_mpv_events(struct owe_mpv *m, bool *resized_out) {
             m->ready = false;
             m->eof = false;
             m->has_video = true;
+            m->chapter = -1;
+            m->loop_chapter = -1;
+            m->intro_loop_chapter = false;
             m->error[0] = '\0';
         } else if (event->event_id == MPV_EVENT_FILE_LOADED) {
-            if (!m->next_failed) m->file_loaded = true;
+            if (!m->next_failed) {
+                m->file_loaded = true;
+                update_intro_loop_chapter(m);
+            }
         } else if (event->event_id == MPV_EVENT_PROPERTY_CHANGE) {
             mpv_event_property *property = event->data;
             if (property && property->format == MPV_FORMAT_FLAG && property->data &&
@@ -846,14 +943,21 @@ static void drain_mpv_events(struct owe_mpv *m, bool *resized_out) {
             } else if (property && strcmp(property->name, "playlist-pos") == 0) {
                 m->playlist_pos = property->format == MPV_FORMAT_INT64 && property->data
                                       ? *(int64_t *)property->data : -1;
-            } else if (property && strcmp(property->name, "chapter") == 0) {
-                if (property->format == MPV_FORMAT_INT64 && property->data) {
-                    int64_t ch = *(int64_t *)property->data;
-                    if (m->intro_chained && m->file_loaded && !m->intro_handed_off &&
-                        m->playlist_pos == 0 && ch >= 1) {
-                        m->intro_loop_chapter = true;
+                update_intro_loop_chapter(m);
+            } else if (property && strcmp(property->name, "chapter-list") == 0) {
+                if (m->intro_chained && !m->intro_handed_off &&
+                    property->format == MPV_FORMAT_NODE && property->data) {
+                    int64_t idx = find_tagged_chapter(property->data, m->loop_chapter_tag,
+                                                      &m->intro_length);
+                    if (idx >= 1) {
+                        m->loop_chapter = idx;
+                        update_intro_loop_chapter(m);
                     }
                 }
+            } else if (property && strcmp(property->name, "chapter") == 0) {
+                m->chapter = property->format == MPV_FORMAT_INT64 && property->data
+                                 ? *(int64_t *)property->data : -1;
+                update_intro_loop_chapter(m);
             } else if (property && strcmp(property->name, "dwidth") == 0) {
                 resized |= m->video_w != property_size(property);
                 m->video_w = property_size(property);
