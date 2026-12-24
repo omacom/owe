@@ -329,7 +329,6 @@ static int switch_to_shell(void) {
     app->shell_resync = false;
     app->engine = OWE_ENGINE_SHELL;
     app->media_pending = false;
-    app->media_waited_off = false;
     app->media_ready = true;
     app->render_paused = -1;
     app->render_feeding = 0;
@@ -418,7 +417,6 @@ static void cancel_handoff(const char *reason) {
     }
     app->handoff_pending = false;
     app->media_pending = false;
-    app->media_waited_off = false;
     app->loaded_path[0] = '\0';
     app->loaded_kind[0] = '\0';
     if (owed_render_is_alive(app->supervisor)) {
@@ -1158,7 +1156,6 @@ void owed_app_wait_intro_shown(struct owe_ipc_client *client) {
 static void media_failed(void) {
     owed_app_t *app = &g_app;
     app->media_pending = false;
-    app->media_waited_off = false;
     app->media_ready = false;
     bool poster = strcmp(app->loaded_kind, "still") == 0 && battery_poster_active() &&
                   strcmp(app->loaded_path, app->source_path) != 0;
@@ -1200,7 +1197,6 @@ static void check_media_ready(void) {
      * comes back on. */
     if (owed_hypr_all_monitors_off(app->hypr)) {
         app->media_waited_off = true;
-        app->media_deadline_ms = media_deadline(app->loaded_kind);
     } else if (app->media_waited_off) {
         app->media_waited_off = false;
         app->media_deadline_ms = media_deadline(app->loaded_kind);
@@ -1242,7 +1238,6 @@ static void check_media_ready(void) {
             OWE_INFO("engine: renderer");
         }
         app->media_pending = false;
-        app->media_waited_off = false;
         app->media_ready = true;
         copy_path(app->last_good_path, sizeof(app->last_good_path), app->loaded_path);
         copy_path(app->last_good_kind, sizeof(app->last_good_kind), app->loaded_kind);
@@ -1535,7 +1530,6 @@ void owed_app_on_renderer_restarted(void) {
     g_app.fail_path[0] = '\0';
     g_app.poster_fail_path[0] = '\0';
     g_app.media_pending = false;
-    g_app.media_waited_off = false;
     g_app.media_ready = false;
     g_app.transition_from[0] = '\0';
     g_app.transition_release_pending = false;
