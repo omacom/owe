@@ -1,6 +1,7 @@
 #pragma once
 
 #include <stdbool.h>
+#include <sys/stat.h>
 #include <stdint.h>
 #include <time.h>
 #include <sys/types.h>
@@ -77,6 +78,9 @@ typedef struct owed_app {
     struct timespec intro_prepared_ctime;
     /* The theme loop chained into the prepared intro, or empty. */
     char intro_prepared_loop[4096];
+    bool intro_prepared_loop_pinned;
+    int intro_prepared_loop_fd;
+    struct stat intro_prepared_loop_stat;
     /* A login intro prepared at startup: until this time the shell keeps the
      * still it draws by itself, without a handoff the intro would undo. */
     int64_t login_intro_until_ms;

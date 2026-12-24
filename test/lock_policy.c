@@ -1388,6 +1388,91 @@ int main(void) {
             unlink(tmp_intro);
         }
 
+        /* Case 6b: A theme switch prepares the intro of the theme it stages,
+         * pinning and chaining its own loop, then renames the theme before the
+         * intro starts. */
+        {
+            char dir[] = "/tmp/owe-stage-loop-XXXXXX";
+            char mk[256], intro[96], loop[96], staged_loop[96], quoted[128], kept_loop[4096];
+            CHECK(mkdtemp(dir));
+            snprintf(mk, sizeof(mk), "mkdir -p %s/next/intros %s/next/loops && echo i >%s/next/intros/a.mp4 && "
+                     "echo l >%s/next/loops/a.mp4", dir, dir, dir, dir);
+            CHECK(system(mk) == 0);
+            g_app.engine = OWE_ENGINE_SHELL;
+            g_app.shell_enabled = 1;
+            renderer.down = false;
+            strcpy(supervisor_reply, "{\"status\":\"ok\"}");
+            snprintf(intro, sizeof(intro), "%s/next/intros/a.mp4", dir);
+            snprintf(staged_loop, sizeof(staged_loop), "%s/next/loops/a.mp4", dir);
+            CHECK(owed_app_prepare_intro(intro) == 0);
+            CHECK(strcmp(g_app.intro_prepared_loop, staged_loop) == 0);
+            CHECK(g_app.intro_prepared_loop_pinned);
+            snprintf(quoted, sizeof(quoted), "\"next\":\"/proc/%ld/fd/%d\"",
+                     (long)getpid(), g_app.intro_prepared_loop_fd);
+            CHECK(strstr(supervisor_last, quoted) != NULL);
+            snprintf(mk, sizeof(mk), "mv %s/next %s/theme", dir, dir);
+            CHECK(system(mk) == 0);
+            snprintf(intro, sizeof(intro), "%s/theme/intros/a.mp4", dir);
+            snprintf(loop, sizeof(loop), "%s/theme/loops/a.mp4", dir);
+            snprintf(quoted, sizeof(quoted), "\"next\":\"%s\"", loop);
+            strcpy(kept_loop, g_app.loop_path);
+            strcpy(g_app.loop_path, loop);
+            CHECK(owed_app_start_intro(intro, false, false) == 0);
+            CHECK(strstr(supervisor_last, "\"cmd\":\"intro-start\"") && strstr(supervisor_last, quoted));
+            CHECK(strcmp(g_app.intro_loop_path, loop) == 0);
+            owed_app_stop_intro("intro cancelled");
+            CHECK(!g_app.intro_prepared_loop_pinned);
+            strcpy(g_app.loop_path, kept_loop);
+            snprintf(mk, sizeof(mk), "rm -r %s", dir);
+            CHECK(system(mk) == 0);
+        }
+
+        /* Case 6c: [loops] mode = "on" chains on battery, and mode = "off"
+         * preserves fade-to-still on AC. */
+        {
+            g_app.loop_still[0] = '\0';
+            strcpy(g_app.source_path, "/theme/1-orbit.jpg");
+            strcpy(g_app.source_kind, "still");
+            g_app.engine = OWE_ENGINE_SHELL;
+            g_app.shell_enabled = 1;
+            shell_plugin_enabled = true;
+            shell_plugin_calls = 0;
+            renderer.down = true;
+            power.battery = true;
+            strcpy(g_app.config.loops_mode, "on");
+            strcpy(supervisor_reply, "{\"status\":\"ok\"}");
+            CHECK(owed_app_start_intro("/theme/intros/1-orbit.mp4", false, false) == 0);
+            CHECK(strstr(supervisor_last, "\"next\":\"/theme/loops/1-orbit.mp4\"") != NULL);
+            strcpy(supervisor_reply,
+                   "{\"status\":\"ok\",\"ready\":true,\"error\":\"\",\"eof\":false,\"intro\":true,"
+                   "\"path\":\"/theme/intros/1-orbit.mp4\",\"kind\":\"video\",\"presented\":1}");
+            owed_app_poll_intro();
+            strcpy(supervisor_reply,
+                   "{\"status\":\"ok\",\"ready\":true,\"error\":\"\",\"eof\":false,\"intro\":false,"
+                   "\"path\":\"/theme/loops/1-orbit.mp4\",\"kind\":\"video\",\"presented\":72}");
+            owed_app_poll_intro();
+            CHECK(!owed_app_intro_active() && g_app.engine == OWE_ENGINE_RENDERER);
+            CHECK(strcmp(g_app.source_path, "/theme/loops/1-orbit.mp4") == 0 &&
+                  strcmp(g_app.loop_still, "/theme/1-orbit.jpg") == 0 &&
+                  !owed_policy_should_pause(g_app.policy) &&
+                  !owed_policy_should_poster(g_app.policy));
+
+            power.battery = false;
+            strcpy(g_app.config.loops_mode, "off");
+            g_app.loop_still[0] = '\0';
+            strcpy(g_app.source_path, "/theme/1-orbit.jpg");
+            strcpy(g_app.source_kind, "still");
+            g_app.engine = OWE_ENGINE_SHELL;
+            g_app.shell_enabled = 1;
+            shell_plugin_enabled = true;
+            renderer.down = true;
+            strcpy(supervisor_reply, "{\"status\":\"ok\"}");
+            CHECK(owed_app_start_intro("/theme/intros/1-orbit.mp4", false, false) == 0);
+            CHECK(strstr(supervisor_last, "\"next\"") == NULL && !*g_app.intro_loop_path);
+            owed_app_stop_intro("intro cancelled");
+            strcpy(g_app.config.loops_mode, "auto");
+        }
+
         /* Case 7: Background change mid-intro cancels cleanly without stale loop handoff. */
         g_app.engine = OWE_ENGINE_SHELL;
         g_app.shell_enabled = 1;

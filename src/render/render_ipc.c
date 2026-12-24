@@ -185,6 +185,18 @@ static void pause_playback(owe_app_t *app) {
     }
 }
 
+/* The loop to follow an intro, or "" when none was sent or it cannot be read. */
+static const char *readable_next(yyjson_val *value) {
+    const char *next = value && yyjson_is_str(value) ? yyjson_get_str(value) : "";
+    struct stat st;
+    if (value && (!owe_json_path(value) || next[0] != '/' || stat(next, &st) != 0 ||
+                  !S_ISREG(st.st_mode) || access(next, R_OK) != 0)) {
+        OWE_WARN("Next loop is not a readable local file");
+        return "";
+    }
+    return next;
+}
+
 static void handle_load(struct owe_render_ipc *ipc, struct owe_ipc_client *c, yyjson_val *root) {
     owe_app_t *app = owe_app_get();
     yyjson_val *vpath;
@@ -209,9 +221,8 @@ static void handle_load(struct owe_render_ipc *ipc, struct owe_ipc_client *c, yy
         yyjson_val *vonce = yyjson_obj_get(root, "once");
         yyjson_val *vmute = yyjson_obj_get(root, "mute");
         yyjson_val *vfrom = yyjson_obj_get(root, "from");
-        yyjson_val *vnext = yyjson_obj_get(root, "next");
         const char *from = vfrom && yyjson_is_str(vfrom) ? yyjson_get_str(vfrom) : "";
-        const char *next = vnext && yyjson_is_str(vnext) ? yyjson_get_str(vnext) : "";
+        const char *next = readable_next(yyjson_obj_get(root, "next"));
         bool once = yyjson_is_bool(vonce) && yyjson_get_bool(vonce);
         bool mute = yyjson_is_bool(vmute) && yyjson_get_bool(vmute);
         bool prepare = yyjson_get_bool(yyjson_obj_get(root, "prepare"));
@@ -219,11 +230,6 @@ static void handle_load(struct owe_render_ipc *ipc, struct owe_ipc_client *c, yy
                       !S_ISREG(st.st_mode) || access(from, R_OK) != 0)) {
             OWE_WARN("Transition image is not a readable local file");
             from = "";
-        }
-        if (vnext && (!owe_json_path(vnext) || next[0] != '/' || stat(next, &st) != 0 ||
-                      !S_ISREG(st.st_mode) || access(next, R_OK) != 0)) {
-            OWE_WARN("Next loop is not a readable local file");
-            next = "";
         }
         if (((once || prepare) && *next ? owe_mpv_load_chained(app->mpv, path, next)
                                         : owe_mpv_load(app->mpv, path, !once && !prepare)) != 0) {
@@ -392,6 +398,8 @@ static void handle_command(void *context, struct owe_ipc_client *c, const char *
          * intro-start plays on from it. */
         bool hold = strcmp(cmd, "intro-hold") == 0;
         if (app && strcmp(app->current_kind, "video") == 0 && (app->preparing || (app->intro && app->paused && !hold))) {
+            const char *next = readable_next(yyjson_obj_get(root, "next"));
+            if (*next) owe_mpv_move_next(app->mpv, next);
             app->preparing = false;
             app->intro = true;
             app->paused = hold;

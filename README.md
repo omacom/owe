@@ -161,7 +161,7 @@ Commands:
 - `{"cmd":"fade","ms":250}` — set the still fade length.
 - `{"cmd":"transition-start"}` — start the fade of a held transition still.
 - `{"cmd":"intro-show"}` — reveal a loaded intro once its outgoing still is ready.
-- `{"cmd":"intro-start"}` — resume a prepared intro and play it once.
+- `{"cmd":"intro-start"}` — resume a prepared intro and play it once. Add `"next":"/abs/loop.mp4"` if the chained theme loop moved after preparation.
 - `{"cmd":"intro-finish","path":"/abs/still.png","ms":750}` — fade the final intro frame into a still and hold it for the shell handoff.
 - `{"cmd":"feed"}` — start muted video output to the lock feed.
 - `{"cmd":"feed-stop"}` — stop the lock feed and release its buffers.

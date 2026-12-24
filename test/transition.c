@@ -1,3 +1,4 @@
+#include <fcntl.h>
 #include <stdbool.h>
 #include <epoxy/gl.h>
 #include <EGL/egl.h>
@@ -841,6 +842,42 @@ int main(void) {
         verify(!app.intro && strcmp(app.current_path, loop_clip) == 0 &&
                owe_mpv_ready(app.mpv) && !owe_mpv_eof(app.mpv) && outputs[0].swaps > swaps,
                "a prepared chained intro hands off directly into its loop after intro-start");
+
+        /* A theme switch renames the loop between preparing and starting. The
+         * loop plays under its new name, in the later playlist item too. */
+        {
+            char moved_loop[sizeof(loop_clip) + 8], pos_arg[64], fd_path[64];
+            command("{\"cmd\":\"park\"}");
+            int loop_fd = open(loop_clip, O_RDONLY | O_CLOEXEC);
+            CHECK(loop_fd >= 0);
+            snprintf(fd_path, sizeof(fd_path), "/proc/self/fd/%d", loop_fd);
+            snprintf(line, sizeof(line),
+                     "{\"cmd\":\"load\",\"path\":\"%s\",\"kind\":\"video\",\"prepare\":true,\"mute\":true,\"next\":\"%s\"}",
+                     intro_clip, fd_path);
+            command(line);
+            /* Rename immediately after load, before the decoder reaches ready,
+             * matching a theme switch that moves its staged directory right
+             * after owe intro-prepare returns. */
+            snprintf(moved_loop, sizeof(moved_loop), "%s.moved", loop_clip);
+            CHECK(rename(loop_clip, moved_loop) == 0);
+            await_video();
+            snprintf(line, sizeof(line), "{\"cmd\":\"intro-start\",\"next\":\"%s\"}", moved_loop);
+            command(line);
+            close(loop_fd);
+            int64_t moved_deadline = now_ms() + 8000;
+            while ((app.intro || strcmp(app.current_path, moved_loop) != 0) && now_ms() < moved_deadline) tick();
+            bool followed = !app.intro && strcmp(app.current_path, moved_loop) == 0;
+            snprintf(pos_arg, sizeof(pos_arg), "%.3f",
+                     app.mpv->intro_length + app.mpv->copy_length * (app.mpv->repeats - 1) + 0.1);
+            const char *seek[] = {"seek", pos_arg, "absolute", NULL};
+            CHECK(mpv_command(app.mpv->handle, seek) >= 0);
+            moved_deadline = now_ms() + 8000;
+            while (!(app.mpv->playlist_pos == 1 && owe_mpv_ready(app.mpv) && app.mpv->intro_length == 0.0) &&
+                   now_ms() < moved_deadline) tick();
+            verify(followed && app.mpv->playlist_pos == 1 && owe_mpv_ready(app.mpv) && !*app.mpv->error,
+                   "a loop renamed after its intro was prepared still follows it and repeats");
+            CHECK(rename(moved_loop, loop_clip) == 0);
+        }
 
         /* A chained loop whose container header is valid but whose video frames
          * are corrupt still lets the intro play, then reports EOF + next_failed. */

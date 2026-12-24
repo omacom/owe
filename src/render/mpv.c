@@ -695,12 +695,39 @@ int owe_mpv_load_chained(struct owe_mpv *m, const char *path, const char *next_l
     return 0;
 }
 
+/* The chained loop now has another name (for example after a staged theme is
+ * renamed into place). The copies behind the intro are already open, while the
+ * pure-loop playlist item after them opens by path later. */
+void owe_mpv_move_next(struct owe_mpv *m, const char *next_loop) {
+    const char *clear[] = { "playlist-clear", NULL };
+    char *pure_loop;
+    int copies = 0;
+    if (!m || !m->intro_chained || !next_loop || !*next_loop ||
+        strcmp(m->next_path, next_loop) == 0) {
+        return;
+    }
+    snprintf(m->next_path, sizeof(m->next_path), "%s", next_loop);
+    pure_loop = loop_edl(next_loop, &copies);
+    if (pure_loop) {
+        const char *append[] = { "loadfile", pure_loop, "append", NULL };
+        mpv_command(m->handle, clear);
+        if (mpv_command(m->handle, append) < 0) {
+            OWE_WARN("failed to append pure loop playlist entry");
+        }
+        free(pure_loop);
+    } else {
+        OWE_WARN("failed to build pure loop playlist entry for %s", next_loop);
+    }
+}
+
 void owe_mpv_stop(struct owe_mpv *m) {
     const char *cmd[] = { "stop", NULL };
     if (!m) {
         return;
     }
+    m->intro_chained = false;
     mpv_command(m->handle, cmd);
+    drain_mpv_events(m, NULL);
     clear_chained_state(m);
     m->has_video = false;
     m->path[0] = '\0';
@@ -815,7 +842,7 @@ static void drain_mpv_events(struct owe_mpv *m, bool *resized_out) {
             mpv_event_property *property = event->data;
             if (property && property->format == MPV_FORMAT_FLAG && property->data &&
                 strcmp(property->name, "eof-reached") == 0) {
-                if (!m->next_failed) m->eof = *(int *)property->data != 0;
+                if (!m->next_failed && m->file_loaded) m->eof = *(int *)property->data != 0;
             } else if (property && strcmp(property->name, "playlist-pos") == 0) {
                 m->playlist_pos = property->format == MPV_FORMAT_INT64 && property->data
                                       ? *(int64_t *)property->data : -1;
@@ -855,13 +882,13 @@ static void drain_mpv_events(struct owe_mpv *m, bool *resized_out) {
             } else if (end && end->reason == MPV_END_FILE_REASON_EOF &&
                        m->intro_chained && m->file_loaded && !m->intro_handed_off) {
                 /* The intro finished, but the chained loop produced no frame
-                 * (e.g. corrupt bitstream). Report EOF and let the daemon fall
-                 * back to the still instead of starting the appended loop item. */
-                const char *clr[] = { "playlist-clear", NULL };
+                 * (e.g. corrupt bitstream). Stop playback and let the daemon
+                 * fall back to the still instead of decoding the appended loop. */
+                const char *stop[] = { "stop", NULL };
                 m->intro_chained = false;
                 m->next_failed = true;
                 m->eof = true;
-                mpv_command(m->handle, clr);
+                mpv_command(m->handle, stop);
                 OWE_WARN("Chained theme loop produced no frames: %s", m->next_path);
             }
         }
