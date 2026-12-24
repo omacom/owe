@@ -977,6 +977,18 @@ int main(void) {
         CHECK(!g_app.handoff_pending && !strcmp(g_app.fail_path, "/return.mp4"));
     }
 
+    /* A rejected load has no first frame to wait for. */
+    {
+        int stops = renderer.stops;
+        renderer.fail_load = true;
+        g_app.renderer_warm_until_ms = monotonic_ms() - 1;
+        owed_app_on_background_changed("/rejected.mp4");
+        renderer.fail_load = false;
+        CHECK(!strcmp(g_app.fail_path, "/rejected.mp4"));
+        process_shell_handoff();
+        CHECK(renderer.stops == stops + 1);
+    }
+
     /* A warm request whose renderer needed longer than the start wait. When
      * its socket appears, the shell still keeps the still, so the renderer
      * gets a warm time and stops when the session locks. */

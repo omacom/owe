@@ -498,7 +498,7 @@ static void process_shell_handoff(void) {
         clear_prepared_intro();
         /* A renderer that is loading a video behind the shell's still is not
          * warm any more: the handoff keeps or stops it. */
-        if ((app->engine == OWE_ENGINE_SHELL && !app->handoff_pending) || login_waiting) {
+        if ((app->engine == OWE_ENGINE_SHELL && !app->media_pending) || login_waiting) {
             owed_supervisor_stop(app->supervisor);
         }
     }
