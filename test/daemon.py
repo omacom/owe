@@ -290,6 +290,47 @@ def main():
                 check(looped, "a still with a theme loop plays the loop")
                 check(os.readlink(current / "background").endswith("backgrounds/road.png"),
                       "the background link keeps naming the still")
+                check(call(daemon_socket, "config")["loops_mode"] == "auto",
+                      "default loops_mode is auto")
+
+                # [loops] mode = "off" in loops.toml (even with no config.toml)
+                # hands the loop back to its still, and mode = "on" or removing
+                # loops.toml brings it back on reload-config.
+                loops_config = root / "owe/loops.toml"
+                loops_config.parent.mkdir(parents=True, exist_ok=True)
+                loops_config.write_text('[loops]\nmode = "off"\n')
+                check(call(daemon_socket, "reload-config")["status"] == "ok",
+                      "daemon reloads loops mode off from loops.toml")
+                check(call(daemon_socket, "config")["loops_mode"] == "off",
+                      "config reports loops_mode off")
+                still_restored = False
+                deadline = time.monotonic() + 8
+                while time.monotonic() < deadline:
+                    if call(daemon_socket, "status")["source_path"].endswith("backgrounds/road.png"):
+                        still_restored = True
+                        break
+                    time.sleep(0.1)
+                check(still_restored, "loops mode off gives way to the still")
+
+                loops_config.write_text('[loops]\nmode = "on"\n')
+                check(call(daemon_socket, "reload-config")["status"] == "ok",
+                      "daemon reloads loops mode on")
+                check(call(daemon_socket, "config")["loops_mode"] == "on",
+                      "config reports loops_mode on")
+                restarted_loop = False
+                deadline = time.monotonic() + 8
+                while time.monotonic() < deadline:
+                    if call(daemon_socket, "status")["source_path"].endswith("backgrounds/loops/road.mp4"):
+                        restarted_loop = True
+                        break
+                    time.sleep(0.1)
+                check(restarted_loop, "loops mode on resumes the theme loop")
+
+                loops_config.unlink()
+                check(call(daemon_socket, "reload-config")["status"] == "ok",
+                      "daemon reloads after removing loops.toml")
+                check(call(daemon_socket, "config")["loops_mode"] == "auto",
+                      "removing loops.toml restores loops_mode auto")
 
                 # An intro still plays from a still whose loop is playing, and
                 # the loop comes back once the intro ends.
