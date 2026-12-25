@@ -17,6 +17,9 @@ void owe_color_free(struct owe_color *color);
 /* The compositor takes surfaces in BT.2020 with the PQ curve. */
 bool owe_color_supported(const struct owe_color *color);
 
+/* The brightest HDR screen in cd/m2, which HDR video has to fit, or 0 when unknown. */
+uint32_t owe_color_peak(const struct owe_color *color);
+
 /* The color state of one screen and its surface. NULL without a manager. */
 struct owe_color_output *owe_color_output_new(struct owe_color *color, struct wl_output *output,
                                               struct wl_surface *surface);

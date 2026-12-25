@@ -753,7 +753,7 @@ void owe_wayland_render_pending(struct owe_wayland *wl) {
         return;
     }
     want_video = app->mpv && owe_mpv_has_video(app->mpv) && !app->paused;
-    hdr = owe_mpv_set_hdr(app->mpv, want_hdr(wl, app));
+    hdr = owe_mpv_set_hdr(app->mpv, want_hdr(wl, app), owe_color_peak(wl->color));
     {
         int need_frame_cb = (app->still && owe_still_has_image(app->still) &&
                              owe_still_needs_frames(app->still)) ||

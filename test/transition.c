@@ -686,15 +686,21 @@ int main(void) {
                        "setparams=color_trc=smpte2084:color_primaries=bt2020:colorspace=bt2020nc",
                        "-c:v", "libx264", "-threads", "1", "-pix_fmt", "yuv420p", bright, NULL};
         CHECK(owe_spawn_capture("ffmpeg", mp4, log, sizeof(log), 10000) == 0);
-        verify(!owe_mpv_set_hdr(app.mpv, true), "an sRGB video never renders as HDR");
+        verify(!owe_mpv_set_hdr(app.mpv, true, 0), "an sRGB video never renders as HDR");
         snprintf(line, sizeof(line), "{\"cmd\":\"load\",\"path\":\"%s\",\"kind\":\"video\"}", bright);
         command(line);
         await_video();
         run_ms(100);
         memcpy(sdr, samples[0], sizeof(sdr));
-        verify(owe_mpv_set_hdr(app.mpv, true), "a PQ video renders as HDR where a screen shows it");
+        verify(owe_mpv_set_hdr(app.mpv, true, 0), "a PQ video renders as HDR where a screen shows it");
         owe_mpv_render_output(app.mpv, &outputs[0]);
         glReadPixels(64, 36, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, hdr);
+        unsigned char peak[4];
+        owe_mpv_set_hdr(app.mpv, true, 600);
+        owe_mpv_render_output(app.mpv, &outputs[0]);
+        glReadPixels(64, 36, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, peak);
+        printf("PQ white on a screen of 600 cd/m2: %u\n", peak[0]);
+        verify(abs(peak[0] - 148) <= 3, "the peak of the screen leaves the white of HDR video alone");
         snprintf(snapshot, sizeof(snapshot), "%s/bright.ppm", root);
         CHECK(owe_mpv_snapshot(app.mpv, snapshot, 128, 72) == 0);
         FILE *file = fopen(snapshot, "rb");

@@ -36,6 +36,8 @@ struct owe_mpv {
     bool file_hdr;
     /* mpv renders BT.2020 PQ instead of sRGB. */
     bool hdr;
+    /* The brightest HDR screen in cd/m2, or 0 when unknown. */
+    unsigned hdr_peak;
     bool paused;
     bool pause_known;
     bool ready;
@@ -546,14 +548,18 @@ static bool file_is_hdr(const char *path) {
 }
 
 static void set_target_hdr(struct owe_mpv *m, bool hdr) {
+    char peak[16] = "auto";
+    if (hdr && m->hdr_peak) snprintf(peak, sizeof(peak), "%u", m->hdr_peak);
+    mpv_set_property_string(m->handle, "target-peak", peak);
     mpv_set_property_string(m->handle, "target-trc", hdr ? "pq" : "auto");
     mpv_set_property_string(m->handle, "target-prim", hdr ? "bt.2020" : "auto");
 }
 
-bool owe_mpv_set_hdr(struct owe_mpv *m, bool allowed) {
+bool owe_mpv_set_hdr(struct owe_mpv *m, bool allowed, unsigned peak) {
     if (!m) return false;
     bool hdr = allowed && m->has_video && m->file_hdr;
-    if (hdr != m->hdr) {
+    if (hdr != m->hdr || (hdr && peak != m->hdr_peak)) {
+        m->hdr_peak = peak;
         set_target_hdr(m, hdr);
         m->hdr = hdr;
         OWE_INFO("mpv renders %s", hdr ? "HDR" : "SDR");
