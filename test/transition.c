@@ -676,6 +676,44 @@ int main(void) {
     }
     await_eof();
     verify(owe_mpv_eof(app.mpv), "a prepared intro plays once rather than looping");
+    {
+        /* PQ code 148 of 255 is about 203 cd/m2, the white of an HDR screen.
+         * An HDR output gets it as it is, and an sRGB output gets it brighter. */
+        char bright[256], snapshot[256], log[2048];
+        unsigned char hdr[4], overlay[4], sdr[4], saved[3] = {0};
+        snprintf(bright, sizeof(bright), "%s/bright.mp4", root);
+        char *mp4[] = {"ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=0x949494:s=128x72:r=30:d=3,"
+                       "setparams=color_trc=smpte2084:color_primaries=bt2020:colorspace=bt2020nc",
+                       "-c:v", "libx264", "-threads", "1", "-pix_fmt", "yuv420p", bright, NULL};
+        CHECK(owe_spawn_capture("ffmpeg", mp4, log, sizeof(log), 10000) == 0);
+        verify(!owe_mpv_set_hdr(app.mpv, true), "an sRGB video never renders as HDR");
+        snprintf(line, sizeof(line), "{\"cmd\":\"load\",\"path\":\"%s\",\"kind\":\"video\"}", bright);
+        command(line);
+        await_video();
+        run_ms(100);
+        memcpy(sdr, samples[0], sizeof(sdr));
+        verify(owe_mpv_set_hdr(app.mpv, true), "a PQ video renders as HDR where a screen shows it");
+        owe_mpv_render_output(app.mpv, &outputs[0]);
+        glReadPixels(64, 36, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, hdr);
+        snprintf(snapshot, sizeof(snapshot), "%s/bright.ppm", root);
+        CHECK(owe_mpv_snapshot(app.mpv, snapshot, 128, 72) == 0);
+        FILE *file = fopen(snapshot, "rb");
+        CHECK(file && fseek(file, -3, SEEK_END) == 0 && fread(saved, 1, 3, file) == 3);
+        fclose(file);
+        const uint8_t white[] = {255, 255, 255, 255};
+        GLuint texture = owe_egl_tex_from_rgba(app.egl, white, 1, 1);
+        outputs[0].hdr = true;
+        owe_egl_draw_texture(app.egl, &outputs[0], texture, 1, 1, 1);
+        outputs[0].hdr = false;
+        glReadPixels(64, 36, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, overlay);
+        owe_egl_tex_free(app.egl, texture);
+        printf("PQ white: HDR %u, sRGB %u, snapshot %u, still on HDR %u\n", hdr[0], sdr[0], saved[0], overlay[0]);
+        verify(abs(hdr[0] - 148) <= 2 && abs(hdr[2] - 148) <= 2, "an HDR output gets the PQ values of the video");
+        verify(abs(overlay[0] - 148) <= 2 && abs(overlay[2] - 148) <= 2, "a still over HDR video has the white of the screen");
+        verify(sdr[0] > 170 && abs(saved[0] - sdr[0]) <= 2, "sRGB outputs and snapshots of an HDR video are tone mapped");
+        unlink(snapshot);
+        unlink(bright);
+    }
     command("{\"cmd\":\"park\"}");
     swaps = outputs[0].swaps;
     run_ms(100);

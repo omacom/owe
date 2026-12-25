@@ -18,6 +18,7 @@ struct owe_gl_prog {
     GLint uv_loc;
     GLint tex_loc;
     GLint alpha_loc;
+    GLint hdr_loc;
     GLint uv_offset_loc;
     GLint uv_scale_loc;
     GLuint vbo;
@@ -29,6 +30,9 @@ struct owe_egl {
     EGLDisplay display;
     EGLContext context;
     EGLConfig config;
+    /* 10 bits per color for HDR video. Its 2 bits of alpha are too few for a
+     * fade, so everything else uses config. NULL when HDR cannot be shown. */
+    EGLConfig hdr_config;
     EGLSurface current;
     struct owe_gl_prog blit;
     bool gles;
@@ -53,10 +57,23 @@ static const char *fs_src = "in vec2 vuv;\n"
                             "uniform float alpha;\n"
                             "uniform vec2 uv_offset;\n"
                             "uniform vec2 uv_scale;\n"
+                            "uniform bool hdr;\n"
                             "out vec4 frag;\n"
+                            /* sRGB to BT.2020 PQ, with white at 203 cd/m2, where
+                             * the compositor expects the white of a PQ surface. */
+                            "vec3 pq(vec3 c) {\n"
+                            "  c = mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)),\n"
+                            "          vec3(greaterThan(c, vec3(0.04045))));\n"
+                            "  c = mat3(0.6274, 0.0691, 0.0164, 0.3293, 0.9195, 0.0880,\n"
+                            "           0.0433, 0.0114, 0.8956) * c;\n"
+                            "  c = pow(c * 203.0 / 10000.0, vec3(0.1593017578125));\n"
+                            "  return pow((0.8359375 + 18.8515625 * c) / (1.0 + 18.6875 * c),\n"
+                            "             vec3(78.84375));\n"
+                            "}\n"
                             "void main() {\n"
                             "  vec2 uv = vuv * uv_scale + uv_offset;\n"
                             "  vec4 c = texture(tex, uv);\n"
+                            "  if (hdr) c.rgb = pq(c.rgb);\n"
                             "  float a = c.a * alpha;\n"
                             "  frag = vec4(c.rgb * a, a);\n"
                             "}\n";
@@ -130,6 +147,7 @@ static int blit_init(struct owe_gl_prog *b, bool gles) {
     b->uv_loc = glGetAttribLocation(b->prog, "uv");
     b->tex_loc = glGetUniformLocation(b->prog, "tex");
     b->alpha_loc = glGetUniformLocation(b->prog, "alpha");
+    b->hdr_loc = glGetUniformLocation(b->prog, "hdr");
     b->uv_offset_loc = glGetUniformLocation(b->prog, "uv_offset");
     b->uv_scale_loc = glGetUniformLocation(b->prog, "uv_scale");
     glGenVertexArrays(1, &b->vao);
@@ -146,9 +164,24 @@ static int blit_init(struct owe_gl_prog *b, bool gles) {
     return 0;
 }
 
+/* The config of HDR surfaces, or NULL. The context has to work with both
+ * configs, which only one made without a config does. */
+static EGLConfig find_hdr_config(EGLDisplay display, bool gles) {
+    const EGLint attribs[] = {
+        EGL_SURFACE_TYPE, EGL_WINDOW_BIT,
+        EGL_RENDERABLE_TYPE, gles ? EGL_OPENGL_ES3_BIT : EGL_OPENGL_BIT,
+        EGL_RED_SIZE, 10, EGL_GREEN_SIZE, 10, EGL_BLUE_SIZE, 10, EGL_ALPHA_SIZE, 2, EGL_NONE,
+    };
+    EGLConfig config = NULL;
+    EGLint count = 0;
+    const char *extensions = eglQueryString(display, EGL_EXTENSIONS);
+    if (!extensions || !strstr(extensions, "EGL_KHR_no_config_context")) return NULL;
+    return eglChooseConfig(display, attribs, &config, 1, &count) && count ? config : NULL;
+}
+
 /* Create a desktop OpenGL 3.2 or later context, or an OpenGL ES 3.0 or later
  * context when gles is set. Logs why the API is not available. */
-static bool create_context(struct owe_egl *e, bool gles) {
+static bool create_context(struct owe_egl *e, bool gles, bool hdr) {
     const char *api = gles ? "OpenGL ES" : "OpenGL";
     EGLint ncfg = 0;
     EGLint cfg_attribs[] = {
@@ -172,6 +205,7 @@ static bool create_context(struct owe_egl *e, bool gles) {
         OWE_WARN("eglChooseConfig %s failed: 0x%x, matches=%d", api, eglGetError(), ncfg);
         return false;
     }
+    if (hdr) e->hdr_config = find_hdr_config(e->display, gles);
     e->context = EGL_NO_CONTEXT;
     for (vi = 0; versions[vi][0] > 0; vi++) {
         EGLint ctx_attribs[] = {
@@ -179,7 +213,8 @@ static bool create_context(struct owe_egl *e, bool gles) {
             EGL_CONTEXT_MINOR_VERSION, versions[vi][1],
             EGL_NONE,
         };
-        e->context = eglCreateContext(e->display, e->config, EGL_NO_CONTEXT, ctx_attribs);
+        e->context = eglCreateContext(e->display, e->hdr_config ? EGL_NO_CONFIG_KHR : e->config,
+                                      EGL_NO_CONTEXT, ctx_attribs);
         if (e->context != EGL_NO_CONTEXT) {
             e->gles = gles;
             return true;
@@ -220,7 +255,8 @@ struct owe_egl *owe_egl_new(struct owe_wayland *wl) {
     OWE_INFO("EGL vendor=%s version=%d.%d", vendor ? vendor : "unknown", major, minor);
     /* Drivers on ARM SoCs, such as Raspberry Pi V3D and Mali on Panfrost, can
      * expose desktop OpenGL below 3.2 or only OpenGL ES. */
-    if (!create_context(e, false) && !create_context(e, true)) {
+    bool hdr = owe_wayland_hdr_supported(wl);
+    if (!create_context(e, false, hdr) && !create_context(e, true, hdr)) {
         OWE_ERROR("no OpenGL 3.2 or OpenGL ES 3.0 context is available");
         eglTerminate(e->display);
         free(e);
@@ -238,6 +274,7 @@ struct owe_egl *owe_egl_new(struct owe_wayland *wl) {
     const char *gl_version = (const char *)glGetString(GL_VERSION);
     OWE_INFO("OpenGL vendor=%s renderer=%s version=%s", gl_vendor ? gl_vendor : "unknown",
              gl_renderer ? gl_renderer : "unknown", gl_version ? gl_version : "unknown");
+    if (e->hdr_config) OWE_INFO("HDR video can be shown as HDR");
     return e;
 }
 
@@ -287,17 +324,43 @@ void *owe_egl_config(struct owe_egl *egl) {
     return egl ? egl->config : NULL;
 }
 
-void *owe_egl_create_window_surface(struct owe_egl *egl, void *egl_window) {
+static EGLSurface create_window_surface(struct owe_egl *egl, void *egl_window, EGLConfig config) {
     EGLSurface s;
     if (!egl || !egl_window) {
         return NULL;
     }
-    s = eglCreateWindowSurface(egl->display, egl->config, (EGLNativeWindowType)egl_window, NULL);
+    s = eglCreateWindowSurface(egl->display, config, (EGLNativeWindowType)egl_window, NULL);
     if (s == EGL_NO_SURFACE) {
         OWE_ERROR("eglCreateWindowSurface failed: 0x%x", eglGetError());
         return NULL;
     }
     return s;
+}
+
+void *owe_egl_create_window_surface(struct owe_egl *egl, void *egl_window) {
+    return egl ? create_window_surface(egl, egl_window, egl->config) : NULL;
+}
+
+bool owe_egl_hdr(struct owe_egl *egl) {
+    return egl && egl->hdr_config;
+}
+
+bool owe_egl_set_output_hdr(struct owe_egl *egl, struct owe_output *out, bool hdr) {
+    if (!out->egl_surface || out->hdr == hdr) return out->egl_surface != NULL;
+    owe_egl_destroy_output(egl, out);
+    out->egl_surface = create_window_surface(egl, out->egl_window,
+                                             hdr ? egl->hdr_config : egl->config);
+    out->hdr = hdr;
+    if (out->egl_surface) {
+        OWE_INFO("output %s HDR %s", out->name, hdr ? "on" : "off");
+        return true;
+    }
+    if (hdr) {
+        egl->hdr_config = NULL;
+        out->egl_surface = owe_egl_create_window_surface(egl, out->egl_window);
+        out->hdr = false;
+    }
+    return false;
 }
 
 void owe_egl_destroy_output(struct owe_egl *egl, struct owe_output *out) {
@@ -478,6 +541,7 @@ void owe_egl_draw_texture(struct owe_egl *egl, struct owe_output *out, unsigned 
     glBindTexture(GL_TEXTURE_2D, tex);
     glUniform1i(b->tex_loc, 0);
     glUniform1f(b->alpha_loc, alpha);
+    glUniform1i(b->hdr_loc, out->hdr);
     glUniform2f(b->uv_offset_loc, off_u, off_v);
     glUniform2f(b->uv_scale_loc, scale_u, scale_v);
     glBindVertexArray(b->vao);
@@ -532,6 +596,7 @@ void owe_egl_draw_texture_overlay(struct owe_egl *egl, struct owe_output *out, u
     glBindTexture(GL_TEXTURE_2D, tex);
     glUniform1i(b->tex_loc, 0);
     glUniform1f(b->alpha_loc, alpha);
+    glUniform1i(b->hdr_loc, out->hdr);
     glUniform2f(b->uv_offset_loc, off_u, off_v);
     glUniform2f(b->uv_scale_loc, scale_u, scale_v);
     glBindVertexArray(b->vao);

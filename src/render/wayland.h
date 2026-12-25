@@ -45,6 +45,9 @@ typedef struct owe_output {
     struct wp_viewport *viewport;
     struct wp_fractional_scale_v1 *fractional;
     void *egl_surface;
+    /* The surface takes HDR video: 10 bits per color in BT.2020 PQ. */
+    bool hdr;
+    struct owe_color_output *color;
     int egl_w;
     int egl_h;
     int swap_interval_set;
@@ -74,6 +77,9 @@ void owe_wayland_skipped_list(struct owe_wayland *wl, char *out, size_t out_len)
 
 owe_output_t *owe_wayland_outputs(struct owe_wayland *wl);
 int owe_wayland_output_count(struct owe_wayland *wl);
+
+/* The compositor can take HDR surfaces, whatever the screens show now. */
+bool owe_wayland_hdr_supported(struct owe_wayland *wl);
 void owe_wayland_mark_intro(struct owe_wayland *wl);
 
 void owe_output_buffer_size(const owe_output_t *out, int *w, int *h);

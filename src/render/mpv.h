@@ -13,6 +13,9 @@ int owe_mpv_load(struct owe_mpv *m, const char *path, bool loop);
 void owe_mpv_stop(struct owe_mpv *m);
 void owe_mpv_set_paused(struct owe_mpv *m, bool paused);
 void owe_mpv_set_muted(struct owe_mpv *m, bool muted);
+/* Render the output frames in BT.2020 PQ from now on when the video is HDR.
+ * Returns whether they are. Offscreen frames are always sRGB. */
+bool owe_mpv_set_hdr(struct owe_mpv *m, bool allowed);
 bool owe_mpv_eof(struct owe_mpv *m);
 
 bool owe_mpv_has_video(struct owe_mpv *m);
