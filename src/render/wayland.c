@@ -720,9 +720,9 @@ static void output_set_opaque(owe_output_t *out, bool opaque) {
 }
 
 /* HDR video goes to every screen as HDR when one of them shows it, and the
- * compositor converts it for the others. The lock feed is plain sRGB. */
+ * compositor converts it for the others. */
 static bool want_hdr(struct owe_wayland *wl, const owe_app_t *app) {
-    if (app->feeding || !owe_egl_hdr(app->egl)) return false;
+    if (!owe_egl_hdr(app->egl)) return false;
     for (owe_output_t *out = wl->outputs; out; out = out->next) {
         if (owe_color_output_hdr(out->color)) return true;
     }
