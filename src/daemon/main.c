@@ -314,9 +314,7 @@ static int daemon_poll_timeout_ms(int64_t now, int64_t tick_ms, bool have_job,
         theme_loop_wanted(&g_app)) {
         clamp_deadline(&timeout, now, g_app.loop_at_ms);
     }
-    if (g_app.power && owed_power_fd_system(g_app.power) < 0) {
-        clamp_deadline(&timeout, now, owed_power_retry_at_ms(g_app.power));
-    }
+    clamp_deadline(&timeout, now, owed_power_retry_at_ms(g_app.power));
     if (have_ipc_clients && (timeout < 0 || timeout > 1000)) {
         timeout = 1000;
     }
