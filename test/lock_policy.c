@@ -1263,6 +1263,8 @@ int main(void) {
         g_app.engine = OWE_ENGINE_SHELL;
         g_app.shell_enabled = 1;
         g_app.handoff_pending = false;
+        g_app.media_pending = false;
+        g_app.media_ready = false;
         g_app.loaded_path[0] = '\0';
         g_app.loaded_kind[0] = '\0';
         g_app.fail_path[0] = '\0';
@@ -1377,9 +1379,9 @@ int main(void) {
         CHECK(g_app.job == NULL && video_job_starts == jobs_disabled);
         CHECK(strcmp(g_app.loaded_path, "/themes/ristretto/0-launch.mp4") == 0);
 
-        /* Renderer status max_width/max_height fallback when Hyprland is absent,
-         * including steady-state refresh on monitor hotplug and pause/resume
-         * while a downscale job is in flight. */
+        /* Without Hyprland and with default video_max_width/height = 0, owed
+         * must query owe-render's output dimensions BEFORE loading the first
+         * video so an oversized clip is never decoded at full resolution. */
         g_app.config.video_downscale = true;
         g_app.config.video_max_width = 0;
         g_app.config.video_max_height = 0;
@@ -1387,15 +1389,114 @@ int main(void) {
         hypr.max_h = 0;
         g_app.render_max_w = 0;
         g_app.render_max_h = 0;
+        g_app.engine = OWE_ENGINE_NONE;
+        g_app.shell_enabled = -1;
+        g_app.handoff_pending = false;
+        g_app.media_pending = false;
+        g_app.media_ready = false;
+        g_app.loaded_path[0] = '\0';
+        g_app.loaded_kind[0] = '\0';
+        renderer.down = true;
+        renderer.late_ready = false;
+        snprintf(supervisor_reply, sizeof(supervisor_reply),
+                 "{\"status\":\"ok\",\"ready\":false,\"error\":\"\","
+                 "\"max_width\":1920,\"max_height\":1080}");
+        {
+            int starts_before_probe = renderer.starts;
+            int loads_before_probe = renderer.loads;
+            set_source("/themes/ristretto/0-launch.mp4", OWE_KIND_VIDEO);
+            CHECK(renderer.starts == starts_before_probe + 1);
+            CHECK(renderer.loads == loads_before_probe && !g_app.media_pending);
+            CHECK(g_app.render_max_w == 1920 && g_app.render_max_h == 1080);
+            CHECK(g_app.job != NULL && g_app.job_kind == OWE_JOB_VIDEO);
+            CHECK(video_job_last_w == 1920 && video_job_last_h == 1080);
+
+            snprintf(video_cache_ready_path, sizeof(video_cache_ready_path),
+                     "/cache/video-18-1920x1080.mp4");
+            snprintf(video_job_result_out, sizeof(video_job_result_out),
+                     "%s", video_cache_ready_path);
+            video_cache_ready = true;
+            video_job_result_ok = 1;
+            video_job_result_passthrough = false;
+            owed_app_on_job_done();
+            CHECK(g_app.job == NULL && g_app.engine == OWE_ENGINE_RENDERER);
+            CHECK(renderer.loads == loads_before_probe + 1);
+            CHECK(strcmp(g_app.loaded_path, "/cache/video-18-1920x1080.mp4") == 0);
+        }
+
+        /* When switching from a shell-owned still without Hyprland, probing
+         * the renderer keeps the shell's still visible, avoids a full-size
+         * load, and arms the warm timer so returning to a still stops it. */
+        g_app.engine = OWE_ENGINE_SHELL;
+        g_app.shell_enabled = 1;
+        g_app.handoff_pending = false;
+        g_app.media_pending = false;
+        g_app.media_ready = false;
+        g_app.loaded_path[0] = '\0';
+        g_app.loaded_kind[0] = '\0';
+        g_app.render_max_w = 0;
+        g_app.render_max_h = 0;
+        g_app.renderer_warm_until_ms = 0;
+        renderer.down = true;
+        video_cache_ready = false;
+        {
+            int loads_before_shell_probe = renderer.loads;
+            set_source("/themes/ristretto/0-launch.mp4", OWE_KIND_VIDEO);
+            CHECK(g_app.job != NULL && video_job_last_w == 1920 && video_job_last_h == 1080);
+            CHECK(renderer.loads == loads_before_shell_probe && !g_app.handoff_pending);
+            CHECK(g_app.engine == OWE_ENGINE_SHELL && g_app.renderer_warm_until_ms > monotonic_ms());
+            int stops_before = renderer.stops;
+            set_source("/themes/ristretto/still.png", OWE_KIND_STILL);
+            CHECK(g_app.job == NULL && g_app.engine == OWE_ENGINE_SHELL);
+            g_app.renderer_warm_until_ms = monotonic_ms() - 1;
+            process_shell_handoff();
+            CHECK(renderer.stops == stops_before + 1 && g_app.renderer_warm_until_ms == 0);
+        }
+
+        /* A slow-starting renderer during the output probe must wait without
+         * calling load or poisoning fail_path. */
+        g_app.engine = OWE_ENGINE_NONE;
+        g_app.shell_enabled = -1;
+        g_app.render_max_w = 0;
+        g_app.render_max_h = 0;
+        g_app.loaded_path[0] = '\0';
+        g_app.loaded_kind[0] = '\0';
+        renderer.down = false;
+        renderer.late_ready = true;
+        {
+            int loads_before_late = renderer.loads;
+            set_source("/themes/ristretto/0-launch.mp4", OWE_KIND_VIDEO);
+            CHECK(g_app.job == NULL && renderer.loads == loads_before_late && !*g_app.fail_path);
+            renderer.late_ready = false;
+        }
+
+        /* When the renderer reports 0x0 outputs initially (e.g., headless),
+         * playback does not stall and does not spam status on repeated policy
+         * passes; once an output appears, downscaling starts immediately. */
+        g_app.engine = OWE_ENGINE_RENDERER;
+        g_app.shell_enabled = 0;
+        g_app.media_pending = false;
+        g_app.media_ready = false;
+        g_app.loaded_path[0] = '\0';
+        g_app.loaded_kind[0] = '\0';
+        g_app.render_max_w = 0;
+        g_app.render_max_h = 0;
+        renderer.down = false;
+        snprintf(supervisor_reply, sizeof(supervisor_reply),
+                 "{\"status\":\"ok\",\"ready\":false,\"error\":\"\"}");
         set_source("/themes/ristretto/0-launch.mp4", OWE_KIND_VIDEO);
         CHECK(g_app.job == NULL && g_app.media_pending);
+        {
+            int sends_after_probe = skip_sends;
+            owed_app_apply_policy();
+            CHECK(skip_sends == sends_after_probe);
+        }
         snprintf(supervisor_reply, sizeof(supervisor_reply),
                  "{\"status\":\"ok\",\"ready\":true,\"error\":\"\","
                  "\"path\":\"/themes/ristretto/0-launch.mp4\",\"kind\":\"video\","
                  "\"max_width\":1920,\"max_height\":1080}");
         check_media_ready();
         CHECK(g_app.render_max_w == 1920 && g_app.render_max_h == 1080 && !g_app.media_pending);
-        owed_app_apply_policy();
         CHECK(g_app.job != NULL && video_job_last_w == 1920 && video_job_last_h == 1080);
 
         /* Both pause and resume must reach the renderer while a job runs. */
@@ -1417,6 +1518,96 @@ int main(void) {
         CHECK(g_app.render_max_w == 3840 && g_app.render_max_h == 2160);
         CHECK(g_app.job != NULL && video_job_last_w == 3840 && video_job_last_h == 2160);
         cancel_job();
+
+        /* Outside Hyprland, a failed video behind the shell's still must not
+         * restart the renderer for a pre-load probe or keep polling (#79), and
+         * a warm renderer whose load is rejected still stops on expiry (#87). */
+        g_app.engine = OWE_ENGINE_SHELL;
+        g_app.shell_enabled = 1;
+        g_app.handoff_pending = false;
+        g_app.media_pending = false;
+        g_app.media_ready = false;
+        g_app.loaded_path[0] = '\0';
+        g_app.loaded_kind[0] = '\0';
+        g_app.render_max_w = 0;
+        g_app.render_max_h = 0;
+        g_app.render_size_probed = false;
+        g_app.renderer_warm_until_ms = 0;
+        renderer.down = true;
+        copy_path(g_app.source_path, sizeof(g_app.source_path), "/themes/ristretto/bad.mp4");
+        snprintf(g_app.source_kind, sizeof(g_app.source_kind), "video");
+        copy_path(g_app.fail_path, sizeof(g_app.fail_path), "/themes/ristretto/bad.mp4");
+        {
+            int starts_before = renderer.starts;
+            int64_t now = monotonic_ms();
+            owed_app_apply_policy();
+            CHECK(renderer.starts == starts_before && !g_app.handoff_pending);
+            CHECK(daemon_poll_timeout_ms(now, now, false, false) != 5);
+        }
+        g_app.fail_path[0] = '\0';
+        g_app.render_max_w = 0;
+        g_app.render_max_h = 0;
+        renderer.down = false;
+        renderer.fail_load = true;
+        snprintf(supervisor_reply, sizeof(supervisor_reply),
+                 "{\"status\":\"ok\",\"ready\":false,\"error\":\"\"}");
+        {
+            int stops_before = renderer.stops;
+            g_app.renderer_warm_until_ms = monotonic_ms() - 1;
+            set_source("/themes/ristretto/rejected.mp4", OWE_KIND_VIDEO);
+            renderer.fail_load = false;
+            CHECK(strcmp(g_app.fail_path, "/themes/ristretto/rejected.mp4") == 0);
+            process_shell_handoff();
+            CHECK(renderer.stops == stops_before + 1);
+        }
+
+        /* A downscaled cached video remains current for theme-set refreshes
+         * while its original source file is unchanged, and reloads once the
+         * source file is replaced (#84). */
+        {
+            char dir[] = "/tmp/owe-pr73-current-XXXXXX";
+            char src[PATH_MAX], tmp[PATH_MAX];
+            CHECK(mkdtemp(dir) != NULL);
+            snprintf(src, sizeof(src), "%s/clip.mp4", dir);
+            snprintf(tmp, sizeof(tmp), "%s/clip.mp4.new", dir);
+            FILE *f = fopen(src, "wb");
+            CHECK(f != NULL);
+            fputs("orig", f);
+            fclose(f);
+
+            g_app.engine = OWE_ENGINE_RENDERER;
+            g_app.shell_enabled = 0;
+            g_app.handoff_pending = false;
+            g_app.media_pending = false;
+            g_app.media_ready = false;
+            g_app.loop_still[0] = '\0';
+            g_app.loop_path[0] = '\0';
+            g_app.loaded_path[0] = '\0';
+            g_app.loaded_kind[0] = '\0';
+            g_app.render_max_w = 1920;
+            g_app.render_max_h = 1080;
+            renderer.down = false;
+            snprintf(video_cache_ready_path, sizeof(video_cache_ready_path),
+                     "/cache/video-18-1920x1080.mp4");
+            video_cache_ready = true;
+            owed_app_on_background_changed(src);
+            CHECK(strcmp(g_app.loaded_path, "/cache/video-18-1920x1080.mp4") == 0);
+            snprintf(supervisor_reply, sizeof(supervisor_reply),
+                     "{\"status\":\"ok\",\"ready\":true,\"error\":\"\","
+                     "\"path\":\"/cache/video-18-1920x1080.mp4\",\"kind\":\"video\"}");
+            check_media_ready();
+            CHECK(g_app.media_ready && owed_app_background_is_current(src));
+
+            f = fopen(tmp, "wb");
+            CHECK(f != NULL);
+            fputs("replaced", f);
+            fclose(f);
+            CHECK(rename(tmp, src) == 0);
+            CHECK(!owed_app_background_is_current(src));
+            unlink(src);
+            rmdir(dir);
+            video_cache_ready = false;
+        }
     }
 
     owed_policy_free(g_app.policy);

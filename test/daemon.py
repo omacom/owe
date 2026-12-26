@@ -37,6 +37,9 @@ log = (root / "commands.jsonl").open("a")
 state = {"status": "ok", "paused": False, "path": "", "kind": "", "outputs": 1,
          "ready": False, "error": "", "has_transition": False,
          "transition_busy": False, "transition_done": False, "presented": 0}
+if os.environ.get("OWE_MOCK_MAX_WIDTH") and os.environ.get("OWE_MOCK_MAX_HEIGHT"):
+    state["max_width"] = int(os.environ["OWE_MOCK_MAX_WIDTH"])
+    state["max_height"] = int(os.environ["OWE_MOCK_MAX_HEIGHT"])
 # Whether the surface has something to show, and so swaps a frame at every status;
 # a no-swap file holds its frames back, as a failing swap would.
 showing = False
@@ -932,6 +935,84 @@ def main():
                 if events is not None:
                     events.close()
                 hypr.close()
+
+    # Without Hyprland and with default video_max_width/height = 0, owed must
+    # query owe-render's output dimensions and downscale an oversized initial
+    # video before ever sending a load for the full-resolution source.
+    with tempfile.TemporaryDirectory(prefix="owe-daemon-nohypr-") as directory:
+        root = Path(directory)
+        shutil.copy2(owed, root / "owed")
+        mock = root / "owe-render"
+        mock.write_text(MOCK)
+        mock.chmod(0o755)
+        current = root / "omarchy/current"
+        current.mkdir(parents=True)
+        big_mp4 = root / "startup-big.mp4"
+        subprocess.run(
+            ["ffmpeg", "-y", "-v", "error", "-nostdin", "-f", "lavfi", "-i",
+             "testsrc2=size=1280x960:rate=24:duration=1", "-c:v", "libx264",
+             "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-threads", "1",
+             str(big_mp4)],
+            check=True, timeout=15,
+        )
+        (current / "background").symlink_to(big_mp4)
+        bin_dir = root / "bin"
+        bin_dir.mkdir()
+        shell_stub = bin_dir / "omarchy-shell"
+        shell_stub.write_text("#!/bin/sh\nexit 0\n")
+        shell_stub.chmod(0o755)
+        env = os.environ.copy()
+        env.update(XDG_RUNTIME_DIR=str(root), XDG_CONFIG_HOME=str(root),
+                   XDG_STATE_HOME=str(root), XDG_CACHE_HOME=str(root),
+                   DBUS_SYSTEM_BUS_ADDRESS=f"unix:path={root}/no-system-bus", OWE_DRM_DPMS="0",
+                   OWE_MOCK_MAX_WIDTH="640", OWE_MOCK_MAX_HEIGHT="360",
+                   PATH=f"{bin_dir}:{env.get('PATH', '')}")
+        env.pop("HYPRLAND_INSTANCE_SIGNATURE", None)
+        daemon_socket = root / "owe/owed.sock"
+        commands_path = root / "commands.jsonl"
+        with (root / "daemon.log").open("w") as log:
+            daemon = subprocess.Popen([str(root / "owed"), "--socket", str(daemon_socket)],
+                                      env=env, stdout=log, stderr=log)
+            try:
+                deadline = time.monotonic() + 15
+                cached_loaded = ""
+                while time.monotonic() < deadline:
+                    if daemon_socket.exists():
+                        st = call(daemon_socket, "status")
+                        lp = st.get("loaded_path", "")
+                        if st.get("media_ready") and "/owe/gif/video-" in lp and lp.endswith(".mp4"):
+                            cached_loaded = lp
+                            break
+                    time.sleep(0.1)
+                check(bool(cached_loaded),
+                      "startup without Hyprland downscales oversized video using renderer output size",
+                      (root / "daemon.log").read_text())
+                commands = [json.loads(line) for line in commands_path.read_text().splitlines()]
+                loads = [c for c in commands if c.get("cmd") == "load"]
+                check(len(loads) == 1 and loads[0].get("path") == cached_loaded,
+                      "oversized startup video is never loaded at full size before downscaling",
+                      json.dumps(commands))
+                status_idx = next((i for i, c in enumerate(commands) if c.get("cmd") == "status"), -1)
+                load_idx = next((i for i, c in enumerate(commands) if c.get("cmd") == "load"), -1)
+                check(0 <= status_idx < load_idx,
+                      "renderer status is queried before the first video load",
+                      json.dumps(commands))
+                probe = json.loads(subprocess.check_output(
+                    ["ffprobe", "-v", "error", "-show_entries",
+                     "stream=codec_name,pix_fmt,width,height,has_b_frames",
+                     "-of", "json", cached_loaded], text=True, timeout=5))
+                s0 = probe["streams"][0]
+                check(s0["codec_name"] == "h264" and s0["pix_fmt"] == "yuv420p" and
+                      s0["width"] == 640 and s0["height"] == 480 and s0["has_b_frames"] == 0,
+                      "startup cached video matches renderer output cap", json.dumps(s0))
+                print("daemon non-Hyprland startup downscale check passed")
+            finally:
+                daemon.send_signal(signal.SIGTERM)
+                try:
+                    daemon.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    daemon.kill()
+                    daemon.wait()
     print("daemon pause after failed load passed")
 
 

@@ -126,6 +126,7 @@ typedef struct owed_app {
     unsigned long job_generation;
     int render_max_w;
     int render_max_h;
+    bool render_size_probed;
     char video_checked_path[4096];
     int video_checked_w;
     int video_checked_h;

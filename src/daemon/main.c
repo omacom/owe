@@ -154,6 +154,52 @@ static bool is_video_checked(const char *path, int cap_w, int cap_h) {
            strcmp(g_app.video_checked_path, path) == 0;
 }
 
+static bool has_hypr_output_size(void) {
+    int hw = 0;
+    int hh = 0;
+    if (g_app.hypr) {
+        owed_hypr_max_output_size(g_app.hypr, &hw, &hh);
+    }
+    return hw > 0 && hh > 0;
+}
+
+static bool record_render_output_size(yyjson_val *root) {
+    owed_app_t *app = &g_app;
+    int mw = (int)yyjson_get_int(yyjson_obj_get(root, "max_width"));
+    int mh = (int)yyjson_get_int(yyjson_obj_get(root, "max_height"));
+    if (mw > 0 && mh > 0) {
+        bool changed = mw != app->render_max_w || mh != app->render_max_h;
+        app->render_max_w = mw;
+        app->render_max_h = mh;
+        return changed;
+    }
+    return false;
+}
+
+/* Query owe-render for its largest output dimensions. Returns true when a
+ * valid status reply was received; sets *changed if bounds updated. */
+static bool query_render_output_size(bool *changed) {
+    owed_app_t *app = &g_app;
+    char reply[OWE_IPC_MAX_LINE];
+    if (changed) *changed = false;
+    if (!owed_render_is_alive(app->supervisor) || owed_supervisor_starting(app->supervisor) ||
+        owed_supervisor_send(app->supervisor, "{\"cmd\":\"status\"}", reply, sizeof(reply)) != 0) {
+        return false;
+    }
+    yyjson_doc *doc = yyjson_read(reply, strlen(reply), 0);
+    if (!doc) {
+        return false;
+    }
+    yyjson_val *root = yyjson_doc_get_root(doc);
+    bool ok = yyjson_equals_str(yyjson_obj_get(root, "status"), "ok");
+    if (ok) {
+        bool updated = record_render_output_size(root);
+        if (changed) *changed = updated;
+    }
+    yyjson_doc_free(doc);
+    return ok;
+}
+
 /* Effective resolution cap for video downscaling: the largest active output,
  * optionally narrowed by [transcode] video_max_width / video_max_height. */
 static void video_target_cap(int *cap_w, int *cap_h) {
@@ -467,6 +513,7 @@ static int activate_renderer(void) {
     }
     app->engine = OWE_ENGINE_RENDERER;
     app->shell_stop_at_ms = 0;
+    app->renderer_warm_until_ms = 0;
     app->shell_enabled = 0;
     app->shell_resync = false;
     return 0;
@@ -480,9 +527,9 @@ static int activate_renderer(void) {
  * shell cannot be suspended either. The renderer draws the same image, so a
  * suspend that runs late reveals that still, not an empty background. The
  * shell keeps its state, and a video suspends it before it plays. */
-static int switch_to_renderer(bool still) {
+static int switch_to_renderer(bool still, bool ensured) {
     owed_app_t *app = &g_app;
-    if (ensure_renderer() != 0) {
+    if (!ensured && ensure_renderer() != 0) {
         return -1;
     }
     if (activate_renderer() == 0) {
@@ -494,6 +541,7 @@ static int switch_to_renderer(bool still) {
     OWE_WARN("shell suspend failed, the renderer draws the still anyway");
     app->engine = OWE_ENGINE_RENDERER;
     app->shell_stop_at_ms = 0;
+    app->renderer_warm_until_ms = 0;
     app->renderer_retry_at_ms = 0;
     return 0;
 }
@@ -511,6 +559,7 @@ static void cancel_handoff(const char *reason) {
     if (owed_render_is_alive(app->supervisor)) {
         owed_supervisor_stop(app->supervisor);
     }
+    app->renderer_warm_until_ms = 0;
     OWE_INFO("renderer handoff cancelled (%s), the shell keeps the still", reason);
 }
 
@@ -1321,17 +1370,16 @@ static void check_media_ready(void) {
         media_failed();
         return;
     }
+    bool size_changed = record_render_output_size(yyjson_doc_get_root(doc));
     if (ready) {
-        yyjson_val *root = yyjson_doc_get_root(doc);
-        int mw = (int)yyjson_get_int(yyjson_obj_get(root, "max_width"));
-        int mh = (int)yyjson_get_int(yyjson_obj_get(root, "max_height"));
-        if (mw > 0 && mh > 0) {
-            app->render_max_w = mw;
-            app->render_max_h = mh;
-        }
         bool matches = render_status_matches(doc, app);
         yyjson_doc_free(doc);
-        if (!matches) return;
+        if (!matches) {
+            if (size_changed && !has_hypr_output_size() && !app->intro_active) {
+                owed_app_apply_policy();
+            }
+            return;
+        }
         if (app->handoff_pending) {
             /* The first frame is drawn, so releasing the shell's still
              * reveals the new media rather than an empty background. */
@@ -1353,8 +1401,14 @@ static void check_media_ready(void) {
         copy_path(app->last_good_path, sizeof(app->last_good_path), app->loaded_path);
         copy_path(app->last_good_kind, sizeof(app->last_good_kind), app->loaded_kind);
         OWE_INFO("media ready: %s", app->loaded_path);
+        if (size_changed && !has_hypr_output_size() && !app->intro_active) {
+            owed_app_apply_policy();
+        }
     } else {
         yyjson_doc_free(doc);
+        if (size_changed && !has_hypr_output_size() && !app->intro_active) {
+            owed_app_apply_policy();
+        }
     }
 }
 
@@ -1363,32 +1417,18 @@ static void check_media_ready(void) {
  * re-evaluates the original video instead of staying on a smaller cache entry. */
 static void refresh_render_output_size(void) {
     owed_app_t *app = &g_app;
-    int hw = 0, hh = 0;
-    char reply[OWE_IPC_MAX_LINE];
-    if (app->engine != OWE_ENGINE_RENDERER || app->intro_active || app->media_pending ||
-        !owed_render_is_alive(app->supervisor)) {
+    bool changed = false;
+    if ((app->engine != OWE_ENGINE_RENDERER &&
+         !(app->job && app->job_kind == OWE_JOB_VIDEO)) ||
+        app->intro_active || app->media_pending ||
+        !owed_render_is_alive(app->supervisor) ||
+        owed_supervisor_starting(app->supervisor)) {
         return;
     }
-    if (app->hypr) {
-        owed_hypr_max_output_size(app->hypr, &hw, &hh);
-        if (hw > 0 && hh > 0) {
-            return;
-        }
-    }
-    if (owed_supervisor_send(app->supervisor, "{\"cmd\":\"status\"}", reply, sizeof(reply)) != 0) {
+    if (has_hypr_output_size()) {
         return;
     }
-    yyjson_doc *doc = yyjson_read(reply, strlen(reply), 0);
-    if (!doc) {
-        return;
-    }
-    yyjson_val *root = yyjson_doc_get_root(doc);
-    int mw = (int)yyjson_get_int(yyjson_obj_get(root, "max_width"));
-    int mh = (int)yyjson_get_int(yyjson_obj_get(root, "max_height"));
-    yyjson_doc_free(doc);
-    if (mw > 0 && mh > 0 && (mw != app->render_max_w || mh != app->render_max_h)) {
-        app->render_max_w = mw;
-        app->render_max_h = mh;
+    if (query_render_output_size(&changed) && changed) {
         owed_app_apply_policy();
     }
 }
@@ -1596,13 +1636,37 @@ void owed_app_apply_policy(void) {
         return;
     }
     copy_path(video, sizeof(video), app->source_path);
+    bool renderer_ensured = false;
 
     /* Downscale oversized video sources once into the transcode cache before
-     * starting the renderer so low-VRAM GPUs never allocate a 4K decode pool
-     * for smaller outputs. On monitor hotplug while a video is already playing,
-     * the current copy stays on screen and swaps when the worker finishes. */
+     * loading them into the renderer so low-VRAM GPUs never allocate a 4K
+     * decode pool for smaller outputs. Outside Hyprland, query owe-render's
+     * output dimensions before the first load so default output-following caps
+     * take effect on startup too. On monitor hotplug while a video is already
+     * playing, the current copy stays on screen and swaps when the worker finishes. */
     if (strcmp(app->source_kind, "video") == 0 && !battery_poster_active()) {
         int cap_w = 0, cap_h = 0;
+        if (app->config.video_downscale && !has_hypr_output_size() && !app->render_size_probed) {
+            if (owed_supervisor_starting(app->supervisor)) {
+                return;
+            }
+            if (!owed_render_is_alive(app->supervisor)) {
+                if (ensure_renderer() != 0) {
+                    return;
+                }
+                renderer_ensured = true;
+                if (app->engine == OWE_ENGINE_SHELL && !app->handoff_pending &&
+                    !app->renderer_warm_until_ms) {
+                    app->shell_stop_at_ms = 0;
+                    app->renderer_warm_until_ms = monotonic_ms() + RENDERER_WARM_MS;
+                }
+            }
+            if (query_render_output_size(NULL)) {
+                app->render_size_probed = true;
+            } else if (!owed_render_is_alive(app->supervisor)) {
+                return;
+            }
+        }
         video_target_cap(&cap_w, &cap_h);
         if (cap_w > 0 && cap_h > 0) {
             bool keyed = owed_transcode_video_path(app->source_path, app->config.video_crf, cap_w, cap_h,
@@ -1642,7 +1706,7 @@ void owed_app_apply_policy(void) {
         /* Keep the shell's still on screen while the renderer loads behind
          * it; check_media_ready lets the shell go after the first frame. */
         if (!app->handoff_pending) {
-            if (ensure_renderer() != 0) {
+            if (!renderer_ensured && ensure_renderer() != 0) {
                 return;
             }
             app->handoff_pending = true;
@@ -1652,7 +1716,7 @@ void owed_app_apply_policy(void) {
             OWE_INFO("renderer loading behind the shell's still");
         }
     } else if (app->engine != OWE_ENGINE_RENDERER || (!shell_engine && app->shell_enabled != 0)) {
-        if (switch_to_renderer(shell_engine) != 0) {
+        if (switch_to_renderer(shell_engine, renderer_ensured) != 0) {
             return;
         }
         OWE_INFO("engine: renderer");
@@ -1790,6 +1854,7 @@ static void reset_after_restart(void) {
     g_app.poster_fail_path[0] = '\0';
     g_app.media_pending = false;
     g_app.media_ready = false;
+    g_app.render_size_probed = false;
     g_app.transition_from[0] = '\0';
     g_app.transition_release_pending = false;
     g_last_skip[0] = '\0';
@@ -1936,6 +2001,7 @@ static void set_source(const char *path, owe_media_kind_t kind) {
     owed_app_t *app = &g_app;
     cancel_job();
     clear_video_checked();
+    app->render_size_probed = false;
     /* The login intro was prepared for the still this replaces. The shell
      * still draws that still, so it takes it over before the new background
      * loads, as it would have at startup. A refresh has cleared source_path,
@@ -1978,6 +2044,7 @@ void owed_app_on_policy_changed(void) {
 
 void owed_app_on_config_reloaded(void) {
     clear_video_checked();
+    g_app.render_size_probed = false;
     owed_app_on_policy_changed();
 }
 
