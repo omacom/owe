@@ -2,7 +2,7 @@
 
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #x); exit(1); } } while (0)
 
-struct owe_mpv { bool muted; bool stopped; bool paused; int resumes; };
+struct owe_mpv { bool hdr; bool muted; bool stopped; bool paused; int resumes; };
 struct owe_still { int result; };
 struct owe_feed { bool active; bool has_clients; };
 static owe_app_t app;
@@ -21,6 +21,10 @@ void owe_mpv_set_muted(struct owe_mpv *mpv, bool muted) { mpv->muted = muted; }
 void owe_mpv_set_paused(struct owe_mpv *mpv, bool paused) {
     mpv->paused = paused;
     if (!paused) mpv->resumes++;
+}
+bool owe_mpv_set_hdr(struct owe_mpv *mpv, bool allowed, unsigned peak) {
+    (void)peak;
+    return mpv->hdr = allowed;
 }
 void owe_mpv_stop(struct owe_mpv *mpv) { mpv->stopped = true; }
 void owe_still_unload(struct owe_still *still) { (void)still; }
@@ -63,6 +67,12 @@ int main(void) {
     stop_feed(&app);
     CHECK(render_requests == 1);
     puts("renderer feed-to-still transition checks passed");
+
+    /* The lock screen takes sRGB, also while the video plays in HDR. */
+    mpv.hdr = true;
+    start_feed(&app);
+    CHECK(app.feeding && !mpv.hdr);
+    puts("renderer HDR to feed transition checks passed");
 
     /* No feed clients can pause mpv without a desktop pause request. */
     app.feeding = feed.active = true;

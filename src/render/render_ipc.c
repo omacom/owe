@@ -170,6 +170,8 @@ static void start_feed(owe_app_t *app) {
         owe_still_unload(app->transition);
         owe_feed_start(app->feed);
         app->feeding = true;
+        /* The lock screen takes the frames as sRGB. */
+        owe_mpv_set_hdr(app->mpv, false, 0);
         app->paused = false;
         owe_mpv_set_muted(app->mpv, true);
         owe_mpv_set_paused(app->mpv, !owe_feed_has_clients(app->feed));

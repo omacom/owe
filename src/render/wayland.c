@@ -7,12 +7,14 @@
 #include <wayland-client.h>
 #include <wayland-egl.h>
 
+#include "color.h"
 #include "display_state.h"
 #include "egl.h"
 #include "log.h"
 #include "mpv.h"
 #include "render.h"
 #include "still.h"
+#include "color-management-v1-client-protocol.h"
 #include "fractional-scale-v1-client-protocol.h"
 #include "viewporter-client-protocol.h"
 #include "wlr-layer-shell-unstable-v1-client-protocol.h"
@@ -30,6 +32,7 @@ struct owe_wayland {
     struct zwlr_layer_shell_v1 *layer_shell;
     struct wp_viewporter *viewporter;
     struct wp_fractional_scale_manager_v1 *fractional_scale;
+    struct owe_color *color;
     struct owe_egl *egl;
     owe_output_t *outputs;
     int output_count;
@@ -257,6 +260,7 @@ static owe_output_t *output_new(struct owe_wayland *wl, struct wl_output *wl_out
                                                      ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT);
     zwlr_layer_surface_v1_set_exclusive_zone(out->layer, -1);
     zwlr_layer_surface_v1_set_keyboard_interactivity(out->layer, 0);
+    out->color = owe_color_output_new(wl->color, wl_output, out->surface);
     region = wl_compositor_create_region(wl->compositor);
     if (region) {
         wl_surface_set_input_region(out->surface, region);
@@ -290,6 +294,7 @@ static void output_free(struct owe_wayland *wl, owe_output_t *out) {
     if (out->egl_window) {
         wl_egl_window_destroy(out->egl_window);
     }
+    owe_color_output_free(out->color);
     if (out->layer) {
         zwlr_layer_surface_v1_destroy(out->layer);
     }
@@ -324,6 +329,8 @@ static void registry_global(void *data, struct wl_registry *registry, uint32_t n
         wl->viewporter = wl_registry_bind(registry, name, &wp_viewporter_interface, 1);
     } else if (strcmp(interface, wp_fractional_scale_manager_v1_interface.name) == 0) {
         wl->fractional_scale = wl_registry_bind(registry, name, &wp_fractional_scale_manager_v1_interface, 1);
+    } else if (strcmp(interface, wp_color_manager_v1_interface.name) == 0) {
+        wl->color = owe_color_new(registry, name);
     } else if (strcmp(interface, wl_output_interface.name) == 0) {
         uint32_t v = version >= 4 ? 4 : version;
         if (wl->registry_ready && wl->compositor && wl->layer_shell) {
@@ -423,6 +430,7 @@ void owe_wayland_destroy_outputs(struct owe_wayland *wl) {
 void owe_wayland_free(struct owe_wayland *wl) {
     if (!wl) return;
     owe_wayland_destroy_outputs(wl);
+    owe_color_free(wl->color);
     if (wl->fractional_scale) {
         wp_fractional_scale_manager_v1_destroy(wl->fractional_scale);
     }
@@ -711,12 +719,23 @@ static void output_set_opaque(owe_output_t *out, bool opaque) {
     out->opaque_h = out->height;
 }
 
+/* HDR video goes to every screen as HDR when one of them shows it, and the
+ * compositor converts it for the others. */
+static bool want_hdr(struct owe_wayland *wl, const owe_app_t *app) {
+    if (!owe_egl_hdr(app->egl)) return false;
+    for (owe_output_t *out = wl->outputs; out; out = out->next) {
+        if (owe_color_output_hdr(out->color)) return true;
+    }
+    return false;
+}
+
 void owe_wayland_render_pending(struct owe_wayland *wl) {
     owe_app_t *app;
     owe_output_t *out;
     int want_video = 0;
     int rendered_video = 0;
     bool rendered_transition = false;
+    bool hdr;
     if (!wl) {
         return;
     }
@@ -734,6 +753,7 @@ void owe_wayland_render_pending(struct owe_wayland *wl) {
         return;
     }
     want_video = app->mpv && owe_mpv_has_video(app->mpv) && !app->paused;
+    hdr = owe_mpv_set_hdr(app->mpv, want_hdr(wl, app), owe_color_peak(wl->color));
     {
         int need_frame_cb = (app->still && owe_still_has_image(app->still) &&
                              owe_still_needs_frames(app->still)) ||
@@ -755,6 +775,7 @@ void owe_wayland_render_pending(struct owe_wayland *wl) {
             if (out->skip_render || !out->frame_ready || output_drm_off(out)) {
                 continue;
             }
+            if (!owe_egl_set_output_hdr(app->egl, out, hdr)) continue;
             out->frame_pending = 0;
             if (app->intro_waiting && app->transition &&
                 owe_still_has_image(app->transition)) {
@@ -819,6 +840,7 @@ void owe_wayland_render_pending(struct owe_wayland *wl) {
                 out->frame_ready = 0;
             }
             output_set_opaque(out, opaque);
+            owe_color_output_mark(out->color, out->hdr);
             if (owe_egl_swap_output(app->egl, out) != 0) {
                 out->swap_failures++;
                 /* A failed swap cannot deliver the callback that gates the next frame. */
@@ -864,6 +886,10 @@ bool owe_wayland_has_pending_retry(struct owe_wayland *wl) {
 
 owe_output_t *owe_wayland_outputs(struct owe_wayland *wl) {
     return wl ? wl->outputs : NULL;
+}
+
+bool owe_wayland_hdr_supported(struct owe_wayland *wl) {
+    return wl && owe_color_supported(wl->color);
 }
 
 int owe_wayland_output_count(struct owe_wayland *wl) {

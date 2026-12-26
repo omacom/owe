@@ -32,6 +32,12 @@ struct owe_mpv {
     /* The length of one copy, read from the file when it was loaded. */
     double copy_length;
     bool has_video;
+    /* The file's header says it is HDR. */
+    bool file_hdr;
+    /* mpv renders BT.2020 PQ instead of sRGB. */
+    bool hdr;
+    /* The brightest HDR screen in cd/m2, or 0 when unknown. */
+    unsigned hdr_peak;
     bool paused;
     bool pause_known;
     bool ready;
@@ -521,6 +527,46 @@ static char *loop_edl(const char *path, int *copies) {
     return edl;
 }
 
+/* The header names a PQ or HLG curve. A file that says so only in the video
+ * stream is shown like before, tone mapped to sRGB. */
+static bool file_is_hdr(const char *path) {
+    AVFormatContext *fmt = NULL;
+    AVDictionary *options = NULL;
+    bool hdr = false;
+    av_dict_set(&options, "format_whitelist", "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm", 0);
+    av_dict_set(&options, "protocol_whitelist", "file", 0);
+    int rc = avformat_open_input(&fmt, path, NULL, &options);
+    av_dict_free(&options);
+    if (rc < 0) return false;
+    for (unsigned i = 0; i < fmt->nb_streams; i++) {
+        const AVCodecParameters *par = fmt->streams[i]->codecpar;
+        hdr |= par->codec_type == AVMEDIA_TYPE_VIDEO &&
+               (par->color_trc == AVCOL_TRC_SMPTE2084 || par->color_trc == AVCOL_TRC_ARIB_STD_B67);
+    }
+    avformat_close_input(&fmt);
+    return hdr;
+}
+
+static void set_target_hdr(struct owe_mpv *m, bool hdr) {
+    char peak[16] = "auto";
+    if (hdr && m->hdr_peak) snprintf(peak, sizeof(peak), "%u", m->hdr_peak);
+    mpv_set_property_string(m->handle, "target-peak", peak);
+    mpv_set_property_string(m->handle, "target-trc", hdr ? "pq" : "auto");
+    mpv_set_property_string(m->handle, "target-prim", hdr ? "bt.2020" : "auto");
+}
+
+bool owe_mpv_set_hdr(struct owe_mpv *m, bool allowed, unsigned peak) {
+    if (!m) return false;
+    bool hdr = allowed && m->has_video && m->file_hdr;
+    if (hdr != m->hdr || (hdr && peak != m->hdr_peak)) {
+        m->hdr_peak = peak;
+        set_target_hdr(m, hdr);
+        m->hdr = hdr;
+        OWE_INFO("mpv renders %s", hdr ? "HDR" : "SDR");
+    }
+    return m->hdr;
+}
+
 int owe_mpv_load(struct owe_mpv *m, const char *path, bool loop) {
     char *edl = NULL;
     int copies = 1;
@@ -546,6 +592,7 @@ int owe_mpv_load(struct owe_mpv *m, const char *path, bool loop) {
     m->copy_length = copies > 1 ? length : 0.0;
     m->error[0] = '\0';
     m->has_video = true;
+    m->file_hdr = file_is_hdr(path);
     /* Keep-open can change mpv's pause state at EOF. Reapply policy after each load. */
     m->pause_known = false;
     m->ready = false;
@@ -818,7 +865,10 @@ static int render_frame(struct owe_mpv *m, int w, int h, FILE *snapshot) {
     glBindFramebuffer(GL_FRAMEBUFFER, fbo);
     glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture, 0);
     if (glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE) {
+        /* A snapshot is an sRGB image. */
+        if (m->hdr) set_target_hdr(m, false);
         rc = owe_mpv_render_fbo(m, (int)fbo, w, h);
+        if (m->hdr) set_target_hdr(m, true);
         if (rc == 0 && snapshot) {
             /* OpenGL ES guarantees only RGBA reads, so drop the alpha byte for the PPM. */
             size_t count = (size_t)w * (size_t)h;
