@@ -36,8 +36,8 @@ omarchy hook install theme-set /usr/share/owe/10-owe-sync
 ```
 
 The daemon also watches the background symlink directly.
-A still with a theme loop beside it, `loops/<stem>.mp4` next to `<stem>.<ext>`, plays the loop in its place while Hyprland's animations are on and the machine is on AC power; the symlink keeps naming the still, and turning animations off or unplugging goes back to it.
-The hook requests a refresh after the theme changes.
+A still with a theme loop beside it, `loops/<stem>.mp4` next to `<stem>.<ext>`, plays the loop in its place while Hyprland's animations are on and the machine is on AC power; the symlink keeps naming the still, and turning animations off or unplugging goes back to it. Set `[loops] mode` to `"on"` to keep playing on battery or `"off"` to stay on the still.
+The hook requests a refresh after the theme changes. A video that already plays from unchanged files keeps playing.
 
 Or build from source, as below.
 
@@ -68,7 +68,7 @@ owe always-animate on
 owe set <path>            # Update the Omarchy background symlink
 owe next                  # Cycle to next theme background
 owe current               # Show current background name
-owe refresh               # Re-read the background symlink now
+owe refresh               # Force a background reload
 owe pause                 # Pause video manually
 owe resume                # Clear manual pause
 owe always-animate on|off # Force animation regardless of policy
@@ -124,7 +124,7 @@ Commands:
   battery, lock, and renderer liveness.
 - `{"cmd":"config"}` — effective config values.
 - `{"cmd":"set","path":"/abs/file"}` validates a local file and atomically updates the Omarchy background symlink.
-- `{"cmd":"refresh"}` — re-resolve the symlink and load now. While an intro plays, a refresh that names the intro's own still file leaves it playing.
+- `{"cmd":"refresh"}` — re-resolve the symlink and reload when the background changed or playback needs recovery. Add `"force":true` to reload an unchanged background. Either form leaves an intro playing if the symlink still names the intro's own still.
 - `{"cmd":"pause"}` — set manual pause.
 - `{"cmd":"resume"}` — clear manual pause.
 - `{"cmd":"idle-pause"}` — set idle pause. It does not clear a manual pause.
@@ -199,16 +199,17 @@ and sleep. Reasons in priority order:
 2. `sleep` pauses playback before suspend.
 3. `dpms-off` applies when every connected monitor reports a known off state.
    Missing DRM data falls back to Hyprland state.
-4. `always-animate` bypasses the automatic pause rules below it.
-5. `idle` pause from the `owe-idle` helper.
-6. `locked` follows logind or Hyprland session state.
-7. `battery` holds or replaces playback while on battery. Off by default.
+4. `screensaver` applies when an `org.omarchy.screensaver` overlay layer is active.
+5. `always-animate` bypasses the automatic pause rules below it.
+6. `idle` pause from the `owe-idle` helper.
+7. `locked` follows logind or Hyprland session state.
+8. `battery` holds or replaces playback while on battery. Off by default.
    Set `battery_mode = "pause"` to hold the current frame, or
    `battery_mode = "poster"` to show a still poster. `battery_poster = true`
    is the same as poster mode.
-8. `blocklist` while a listed process runs. Off by default.
-9. `fullscreen` applies when fullscreen windows cover all active outputs. Hidden workspaces do not count.
-10. `occupied` applies when all active outputs have visible windows. Off by default, enable with
+9. `blocklist` while a listed process runs. Off by default.
+10. `fullscreen` applies when fullscreen windows cover all active outputs. Hidden workspaces do not count.
+11. `occupied` applies when all active outputs have visible windows. Off by default, enable with
    `occupied_workspace = true` to save power on busy desktops.
 
 Idle pauses are optional. Wire the `owe-idle` helper into `hypridle`
@@ -216,7 +217,7 @@ and it sets the idle pause. `owe resume` clears only the manual pause,
 so an idle resume never releases a manual pause.
 
 To bypass automatic pause rules, run `owe always-animate on`.
-Manual pause, sleep and DPMS off still take precedence.
+Manual pause, sleep, DPMS off and screensaver still take precedence.
 
 A locked session can keep video moving through the muted lock feed instead
 of the desktop layer. The feed honors manual pause, sleep, DPMS, idle,
@@ -335,6 +336,7 @@ Copy `config/config.toml` to `~/.config/owe/config.toml` and run
 an existing file.
 
 The daemon uses `$XDG_CONFIG_HOME/owe/config.toml` when `XDG_CONFIG_HOME` is set.
+An optional `$XDG_CONFIG_HOME/owe/loops.toml` drop-in is loaded on top of `config.toml` when present.
 An invalid reload preserves the current configuration.
 The journal identifies the file and line of a syntax error.
 Unknown keys produce a warning.
@@ -346,6 +348,7 @@ Unknown keys produce a warning.
 | `pause` | `battery_poster` | `false` | Boolean |
 | `pause` | `battery_mode` | `"play"` | `"play"`, `"pause"`, `"poster"` |
 | `pause` | `blocklist` | `[]` | At most 16 process names, at most 63 bytes per name |
+| `loops` | `mode` | `"auto"` | `"auto"`, `"on"`, `"off"` |
 | `transcode` | `gif_fps` | `20` | 5 to 50 |
 | `transcode` | `gif_crf` | `20` | 0 to 51 |
 | `transcode` | `max_width` | `2560` | 320 to 16384 |

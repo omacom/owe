@@ -41,6 +41,7 @@ struct owe_mpv {
     bool has_frame;
     int video_w;
     int video_h;
+    int video_rotate;
     /* The core sends these values as property events. A synchronous read on
      * the render thread can wait 200 ms while the core waits for this thread. */
     char hwdec_current[64];
@@ -333,6 +334,10 @@ struct owe_mpv *owe_mpv_new(struct owe_wayland *wl) {
     set_opt(m->handle, "load-stats-overlay", "no");
     set_opt(m->handle, "ytdl", "no");
     set_opt(m->handle, "idle", "yes");
+    /* mpv expands the window title once per frame, even with no window. The
+     * default title reads the file name, and a loop's file name is an EDL of
+     * LOOP_COPIES paths: tens of kilobytes to copy and unescape each time. */
+    set_opt(m->handle, "title", "owe");
     /* Wallpapers loop a local file. No backward cache, small forward cache,
      * and a small decoder frame pool cut resident memory with no visual cost. */
     set_opt(m->handle, "demuxer-max-bytes", "32MiB");
@@ -388,6 +393,7 @@ struct owe_mpv *owe_mpv_new(struct owe_wayland *wl) {
     mpv_observe_property(m->handle, 2, "dwidth", MPV_FORMAT_INT64);
     mpv_observe_property(m->handle, 3, "dheight", MPV_FORMAT_INT64);
     mpv_observe_property(m->handle, 4, "hwdec-current", MPV_FORMAT_STRING);
+    mpv_observe_property(m->handle, 5, "video-out-params/rotate", MPV_FORMAT_INT64);
     OWE_INFO("libmpv ready");
     return m;
 }
@@ -630,8 +636,9 @@ static int property_size(const mpv_event_property *property) {
 }
 
 int owe_mpv_video_size(struct owe_mpv *m, int *w, int *h) {
-    if (w) *w = m ? m->video_w : 0;
-    if (h) *h = m ? m->video_h : 0;
+    bool swapped = m && (m->video_rotate == 90 || m->video_rotate == 270);
+    if (w) *w = m ? (swapped ? m->video_h : m->video_w) : 0;
+    if (h) *h = m ? (swapped ? m->video_w : m->video_h) : 0;
     return m && m->video_w > 0 && m->video_h > 0 ? 0 : -1;
 }
 
@@ -672,6 +679,12 @@ bool owe_mpv_process_updates(struct owe_mpv *m) {
             } else if (property && strcmp(property->name, "dheight") == 0) {
                 resized |= m->video_h != property_size(property);
                 m->video_h = property_size(property);
+            } else if (property && strcmp(property->name, "video-out-params/rotate") == 0) {
+                int rot = (property->format == MPV_FORMAT_INT64 && property->data)
+                              ? (int)(((*(int64_t *)property->data % 360) + 360) % 360)
+                              : 0;
+                resized |= m->video_rotate != rot;
+                m->video_rotate = rot;
             } else if (property && strcmp(property->name, "hwdec-current") == 0) {
                 snprintf(m->hwdec_current, sizeof(m->hwdec_current), "%s",
                          property->format == MPV_FORMAT_STRING && property->data

@@ -5,7 +5,7 @@
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #x); exit(1); } } while (0)
 
 struct owed_power { bool locked; bool sleeping; bool battery; int fd; int64_t retry_at; };
-struct owed_hypr { bool locked; bool off; bool fullscreen; int event_fd; int monitor_refreshes; };
+struct owed_hypr { bool locked; bool off; bool fullscreen; bool screensaver; int event_fd; int monitor_refreshes; };
 struct owed_supervisor { int starts; int stops; bool feeding; bool paused; bool fail_start; bool fail_load; int loads; bool down; bool last_hold; bool late_ready; };
 static char covered_names[1024];
 static int skip_sends;
@@ -41,6 +41,7 @@ int64_t owed_power_retry_at_ms(struct owed_power *p) { return p && p->fd < 0 ? p
 bool owed_hypr_locked(struct owed_hypr *h) { return h && h->locked; }
 bool owed_hypr_all_monitors_off(struct owed_hypr *h) { return h && h->off; }
 bool owed_hypr_any_fullscreen(struct owed_hypr *h) { return h && h->fullscreen; }
+bool owed_hypr_screensaver(struct owed_hypr *h) { return h && h->screensaver; }
 bool owed_hypr_any_window_visible(struct owed_hypr *h) { (void)h; return false; }
 bool owed_hypr_animations_off(struct owed_hypr *h) { (void)h; return false; }
 int owed_hypr_event_fd(struct owed_hypr *h) { return h ? h->event_fd : -1; }
@@ -175,6 +176,37 @@ int main(void) {
     CHECK(strcmp(owed_policy_reason(g_app.policy), "always-animate") == 0);
     g_app.always_animate = false;
     owed_policy_recompute(g_app.policy);
+
+    /* A fullscreen screensaver overlay pauses video, also with always-animate,
+     * and resumes cleanly once the overlay closes. */
+    hypr.locked = false;
+    apply();
+    CHECK(!owed_policy_should_pause(g_app.policy) && !renderer.paused);
+    hypr.screensaver = true;
+    apply();
+    CHECK(owed_policy_should_pause(g_app.policy));
+    CHECK(strcmp(owed_policy_reason(g_app.policy), "screensaver") == 0);
+    CHECK(renderer.paused);
+    g_app.always_animate = true;
+    apply();
+    CHECK(owed_policy_should_pause(g_app.policy));
+    CHECK(strcmp(owed_policy_reason(g_app.policy), "screensaver") == 0);
+    CHECK(renderer.paused);
+    hypr.off = true;
+    apply();
+    CHECK(strcmp(owed_policy_reason(g_app.policy), "dpms-off") == 0);
+    hypr.off = false;
+    hypr.screensaver = false;
+    apply();
+    CHECK(!owed_policy_should_pause(g_app.policy));
+    CHECK(strcmp(owed_policy_reason(g_app.policy), "always-animate") == 0);
+    CHECK(!renderer.paused);
+    g_app.always_animate = false;
+    apply();
+    CHECK(!owed_policy_should_pause(g_app.policy));
+    CHECK(strcmp(owed_policy_reason(g_app.policy), "visible") == 0);
+    hypr.locked = true;
+    apply();
 
     finish_media("/still.png", "still");
     CHECK(!renderer.feeding && !g_app.render_feeding);
@@ -525,13 +557,19 @@ int main(void) {
     CHECK(g_app.engine == OWE_ENGINE_SHELL);
     power.locked = false;
 
-    /* A fullscreen window and an explicit stop also interrupt. */
+    /* A fullscreen window, screensaver, and an explicit stop also interrupt. */
     strcpy(supervisor_reply, "{\"status\":\"ok\",\"ready\":true,\"error\":\"\",\"eof\":false}");
     CHECK(owed_app_start_intro("/intro.mp4", true, false) == 0);
     hypr.fullscreen = true;
     owed_app_poll_intro();
     CHECK(!owed_app_intro_active());
     hypr.fullscreen = false;
+    CHECK(owed_app_start_intro("/intro.mp4", true, false) == 0);
+    hypr.screensaver = true;
+    owed_app_poll_intro();
+    CHECK(!owed_app_intro_active());
+    CHECK(owed_app_start_intro("/intro.mp4", true, false) != 0);
+    hypr.screensaver = false;
     CHECK(owed_app_start_intro("/intro.mp4", true, false) == 0);
     owed_app_stop_intro("intro cancelled");
     CHECK(!owed_app_intro_active());
@@ -949,6 +987,46 @@ int main(void) {
         CHECK(!strcmp(g_app.loaded_path, "/return.mp4"));
     }
 
+    /* With every screen off the renderer draws no first frame, so that video
+     * waits for a screen instead of running out of time (#82). The daemon
+     * wakes only for its tick meanwhile, and the end of the renderer's warm
+     * time leaves the load alone. */
+    {
+        int stops = renderer.stops;
+        int64_t now = monotonic_ms();
+        strcpy(supervisor_reply, "{\"status\":\"ok\",\"ready\":false,\"error\":\"\"}");
+        hypr.off = true;
+        g_app.media_deadline_ms = now - 1;
+        g_app.renderer_warm_until_ms = now - 1;
+        check_media_ready();
+        process_shell_handoff();
+        CHECK(g_app.handoff_pending && !*g_app.fail_path && renderer.stops == stops);
+        CHECK(daemon_poll_timeout_ms(now, now, false, false) == 2000);
+        /* Once a screen is on, the video gets a full fresh deadline to start,
+         * even if the previous deadline had already expired while off. */
+        hypr.off = false;
+        g_app.media_deadline_ms = now - 1;
+        check_media_ready();
+        CHECK(g_app.handoff_pending && !*g_app.fail_path);
+        CHECK(g_app.media_deadline_ms >= monotonic_ms() + MEDIA_READY_TIMEOUT_MS - 100);
+        CHECK(daemon_poll_timeout_ms(now, now, false, false) == 5);
+        g_app.media_deadline_ms = now - 1;
+        check_media_ready();
+        CHECK(!g_app.handoff_pending && !strcmp(g_app.fail_path, "/return.mp4"));
+    }
+
+    /* A rejected load has no first frame to wait for. */
+    {
+        int stops = renderer.stops;
+        renderer.fail_load = true;
+        g_app.renderer_warm_until_ms = monotonic_ms() - 1;
+        owed_app_on_background_changed("/rejected.mp4");
+        renderer.fail_load = false;
+        CHECK(!strcmp(g_app.fail_path, "/rejected.mp4"));
+        process_shell_handoff();
+        CHECK(renderer.stops == stops + 1);
+    }
+
     /* A warm request whose renderer needed longer than the start wait. When
      * its socket appears, the shell still keeps the still, so the renderer
      * gets a warm time and stops when the session locks. */
@@ -1059,14 +1137,45 @@ int main(void) {
         /* Connected IPC client bounds timeout for idle client expiry. */
         CHECK(daemon_poll_timeout_ms(now, 0, false, true) == 1000);
 
-        /* Theme loop delay wakes on AC, but stays asleep (-1) on battery. */
+        /* Theme loop delay follows [loops] mode: auto wakes on AC only,
+         * on wakes on battery too, and off stays asleep even on AC. */
         strcpy(g_app.loop_path, "/loop.mp4");
         g_app.loop_at_ms = now + 750;
         CHECK(daemon_poll_timeout_ms(now, 0, false, false) == 750);
         power.battery = true;
         CHECK(daemon_poll_timeout_ms(now, 0, false, false) == -1);
+        strcpy(g_app.config.loops_mode, "on");
+        CHECK(daemon_poll_timeout_ms(now, 0, false, false) == 750);
         power.battery = false;
+        strcpy(g_app.config.loops_mode, "off");
+        CHECK(daemon_poll_timeout_ms(now, 0, false, false) == -1);
+
+        /* process_theme_loop respects [loops] mode across battery and AC. */
+        g_app.loop_at_ms = monotonic_ms() - 1;
+        strcpy(g_app.source_path, "/still.png");
+        strcpy(g_app.source_kind, "still");
+        g_app.loop_still[0] = '\0';
+        g_app.loop_failed[0] = '\0';
+        strcpy(g_app.config.loops_mode, "auto");
+        power.battery = true;
+        process_theme_loop();
+        CHECK(strcmp(g_app.source_path, "/still.png") == 0 && !*g_app.loop_still);
+        strcpy(g_app.config.loops_mode, "on");
+        process_theme_loop();
+        CHECK(strcmp(g_app.source_path, "/loop.mp4") == 0 &&
+              strcmp(g_app.loop_still, "/still.png") == 0 &&
+              !owed_policy_should_pause(g_app.policy) &&
+              !owed_policy_should_poster(g_app.policy));
+        power.battery = false;
+        strcpy(g_app.config.loops_mode, "off");
+        process_theme_loop();
+        CHECK(strcmp(g_app.source_path, "/still.png") == 0 && !*g_app.loop_still);
+        strcpy(g_app.config.loops_mode, "auto");
         g_app.loop_path[0] = '\0';
+        g_app.engine = OWE_ENGINE_SHELL;
+        g_app.handoff_pending = false;
+        g_app.shell_stop_at_ms = 0;
+        renderer.down = true;
 
         /* One-shot shell stop and warm deadlines wake at the exact deadline. */
         g_app.shell_stop_at_ms = now + 1200;
