@@ -22,7 +22,7 @@ struct owed_hypr {
     size_t event_len;
     yyjson_doc *clients_doc;
     yyjson_doc *monitors_doc;
-    yyjson_doc *layers_doc;
+    bool layers_dirty;
     int drm_off;
     bool any_fullscreen;
     bool any_window_visible;
@@ -190,7 +190,15 @@ static void recompute(struct owed_hypr *h, bool check_drm) {
     h->any_fullscreen = owe_outputs_covered_docs(h->clients_doc, h->monitors_doc, true);
     h->any_window_visible = owe_outputs_covered_docs(h->clients_doc, h->monitors_doc, false);
     owe_outputs_covered_list(h->clients_doc, h->monitors_doc, true, h->covered, sizeof(h->covered));
-    h->screensaver = layers_has_screensaver(h->layers_doc);
+    /* Keep a failed layer query pending for the next monitor refresh. */
+    if (h->layers_dirty) {
+        yyjson_doc *layers = NULL;
+        if (request_doc(h, "layers", &layers, true) == 0) {
+            h->screensaver = layers_has_screensaver(layers);
+            h->layers_dirty = false;
+            yyjson_doc_free(layers);
+        }
+    }
     h->locked = false;
     if (h->monitors_doc) {
         yyjson_val *root = yyjson_doc_get_root(h->monitors_doc), *m;
@@ -248,7 +256,7 @@ void owed_hypr_refresh(struct owed_hypr *h) {
     if (!h) return;
     request_doc(h, "clients", &h->clients_doc, false);
     request_doc(h, "monitors", &h->monitors_doc, false);
-    request_doc(h, "layers", &h->layers_doc, true);
+    h->layers_dirty = true;
     refresh_animations(h);
     recompute(h, true);
 }
@@ -278,7 +286,6 @@ void owed_hypr_free(struct owed_hypr *h) {
     if (h->event_fd >= 0) close(h->event_fd);
     yyjson_doc_free(h->clients_doc);
     yyjson_doc_free(h->monitors_doc);
-    yyjson_doc_free(h->layers_doc);
     free(h);
 }
 
@@ -338,7 +345,7 @@ int owed_hypr_poll(struct owed_hypr *h) {
     if (need_animations) refresh_animations(h);
     if (need_clients) request_doc(h, "clients", &h->clients_doc, false);
     if (need_monitors) request_doc(h, "monitors", &h->monitors_doc, false);
-    if (need_layers) request_doc(h, "layers", &h->layers_doc, true);
+    if (need_layers) h->layers_dirty = true;
     if (need_clients || need_monitors || need_layers) recompute(h, need_monitors);
     return (need_clients || need_monitors || need_layers) ? 1 : 0;
 }

@@ -156,6 +156,19 @@ int main(void) {
     CHECK(owed_hypr_screensaver(live_h));
     CHECK(policy_changes == before + 3);
 
+    /* A failed close query must not leave playback paused until the next event. */
+    pthread_mutex_lock(&mock.mu);
+    mock.layers_json = "";
+    pthread_mutex_unlock(&mock.mu);
+    send_event_and_poll(live_h, ev_cli, "closelayer>>org.omarchy.screensaver\n");
+    CHECK(owed_hypr_screensaver(live_h));
+    pthread_mutex_lock(&mock.mu);
+    mock.layers_json = layers_empty;
+    pthread_mutex_unlock(&mock.mu);
+    owed_hypr_tick(live_h);
+    CHECK(!owed_hypr_screensaver(live_h));
+    CHECK(policy_changes == before + 4);
+
     owed_hypr_free(live_h);
     close(ev_cli);
     close(ev_srv);
