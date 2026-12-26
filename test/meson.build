@@ -22,8 +22,10 @@ power_test = executable('owe-power-test',
 test('power', power_test)
 
 hypr_test = executable('owe-hypr-test',
-  files('hypr.c', '../src/common/common_ipc.c'),
+  files('hypr.c', '../src/common/common_ipc.c', '../src/common/display_state.c',
+    '../src/common/log.c') + yyjson_sources,
   include_directories : [common_inc, yyjson_inc, include_directories('../src/daemon')],
+  dependencies : threads_dep,
   c_args : ['-ffunction-sections', '-fdata-sections'],
   link_args : ['-Wl,--gc-sections'])
 test('hypr', hypr_test)

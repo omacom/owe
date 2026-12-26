@@ -22,11 +22,13 @@ struct owed_hypr {
     size_t event_len;
     yyjson_doc *clients_doc;
     yyjson_doc *monitors_doc;
+    yyjson_doc *layers_doc;
     int drm_off;
     bool any_fullscreen;
     bool any_window_visible;
     bool all_monitors_off;
     bool locked;
+    bool screensaver;
     bool animations_off;
     int monitor_count;
     char covered[1024];
@@ -150,12 +152,45 @@ done:
     return 0;
 }
 
+#define SCREENSAVER_NAMESPACE "org.omarchy.screensaver"
+
+static bool level_has_screensaver(yyjson_val *layers) {
+    size_t i, n;
+    yyjson_val *layer;
+    if (!yyjson_is_arr(layers)) return false;
+    yyjson_arr_foreach(layers, i, n, layer) {
+        yyjson_val *ns = yyjson_obj_get(layer, "namespace");
+        if (yyjson_is_str(ns) && strcmp(yyjson_get_str(ns), SCREENSAVER_NAMESPACE) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool layers_has_screensaver(yyjson_doc *doc) {
+    yyjson_val *root = doc ? yyjson_doc_get_root(doc) : NULL;
+    size_t i, n, li, ln;
+    yyjson_val *mon_key, *mon, *lvl_key, *lvl;
+    if (!yyjson_is_obj(root)) return false;
+    yyjson_obj_foreach(root, i, n, mon_key, mon) {
+        yyjson_val *levels = yyjson_obj_get(mon, "levels");
+        (void)mon_key;
+        if (!yyjson_is_obj(levels)) continue;
+        yyjson_obj_foreach(levels, li, ln, lvl_key, lvl) {
+            (void)lvl_key;
+            if (level_has_screensaver(lvl)) return true;
+        }
+    }
+    return false;
+}
+
 static void recompute(struct owed_hypr *h, bool check_drm) {
     bool fs = h->any_fullscreen, vis = h->any_window_visible, off = h->all_monitors_off;
-    bool locked = h->locked;
+    bool locked = h->locked, screensaver = h->screensaver;
     h->any_fullscreen = owe_outputs_covered_docs(h->clients_doc, h->monitors_doc, true);
     h->any_window_visible = owe_outputs_covered_docs(h->clients_doc, h->monitors_doc, false);
     owe_outputs_covered_list(h->clients_doc, h->monitors_doc, true, h->covered, sizeof(h->covered));
+    h->screensaver = layers_has_screensaver(h->layers_doc);
     h->locked = false;
     if (h->monitors_doc) {
         yyjson_val *root = yyjson_doc_get_root(h->monitors_doc), *m;
@@ -185,7 +220,7 @@ static void recompute(struct owed_hypr *h, bool check_drm) {
     if (check_drm) h->drm_off = owe_drm_all_off("/sys/class/drm");
     if (h->drm_off >= 0) h->all_monitors_off = h->drm_off != 0;
     if (fs != h->any_fullscreen || vis != h->any_window_visible || off != h->all_monitors_off ||
-        locked != h->locked)
+        locked != h->locked || screensaver != h->screensaver)
         owed_app_on_policy_changed();
 }
 
@@ -213,6 +248,7 @@ void owed_hypr_refresh(struct owed_hypr *h) {
     if (!h) return;
     request_doc(h, "clients", &h->clients_doc, false);
     request_doc(h, "monitors", &h->monitors_doc, false);
+    request_doc(h, "layers", &h->layers_doc, true);
     refresh_animations(h);
     recompute(h, true);
 }
@@ -242,6 +278,7 @@ void owed_hypr_free(struct owed_hypr *h) {
     if (h->event_fd >= 0) close(h->event_fd);
     yyjson_doc_free(h->clients_doc);
     yyjson_doc_free(h->monitors_doc);
+    yyjson_doc_free(h->layers_doc);
     free(h);
 }
 
@@ -267,6 +304,7 @@ int owed_hypr_poll(struct owed_hypr *h) {
     size_t consumed = 0;
     bool need_clients = false;
     bool need_monitors = false;
+    bool need_layers = false;
     bool need_animations = false;
     char *nl;
     while ((nl = memchr(h->event_buf + consumed, '\n', h->event_len - consumed))) {
@@ -288,6 +326,9 @@ int owed_hypr_poll(struct owed_hypr *h) {
                    event_is(event, "monitoradded") || event_is(event, "monitoraddedv2") ||
                    event_is(event, "monitorremoved") || event_is(event, "monitorremovedv2")) {
             need_monitors = true;
+        } else if (strcmp(event, "openlayer>>" SCREENSAVER_NAMESPACE) == 0 ||
+                   strcmp(event, "closelayer>>" SCREENSAVER_NAMESPACE) == 0) {
+            need_layers = true;
         }
         consumed = (size_t)(nl - h->event_buf) + 1;
     }
@@ -297,14 +338,16 @@ int owed_hypr_poll(struct owed_hypr *h) {
     if (need_animations) refresh_animations(h);
     if (need_clients) request_doc(h, "clients", &h->clients_doc, false);
     if (need_monitors) request_doc(h, "monitors", &h->monitors_doc, false);
-    if (need_clients || need_monitors) recompute(h, need_monitors);
-    return (need_clients || need_monitors) ? 1 : 0;
+    if (need_layers) request_doc(h, "layers", &h->layers_doc, true);
+    if (need_clients || need_monitors || need_layers) recompute(h, need_monitors);
+    return (need_clients || need_monitors || need_layers) ? 1 : 0;
 }
 
 bool owed_hypr_any_fullscreen(struct owed_hypr *h) { return h && h->any_fullscreen; }
 bool owed_hypr_any_window_visible(struct owed_hypr *h) { return h && h->any_window_visible; }
 bool owed_hypr_all_monitors_off(struct owed_hypr *h) { return h && h->all_monitors_off; }
 bool owed_hypr_locked(struct owed_hypr *h) { return h && h->locked; }
+bool owed_hypr_screensaver(struct owed_hypr *h) { return h && h->screensaver; }
 bool owed_hypr_animations_off(struct owed_hypr *h) { return h && h->animations_off; }
 int owed_hypr_monitor_count(struct owed_hypr *h) { return h ? h->monitor_count : 0; }
 const char *owed_hypr_covered_names(struct owed_hypr *h) { return h ? h->covered : ""; }

@@ -57,6 +57,11 @@ void owed_policy_recompute(struct owed_policy *p) {
         reason = "dpms-off";
         goto done;
     }
+    if (app->hypr && owed_hypr_screensaver(app->hypr)) {
+        pause = true;
+        reason = "screensaver";
+        goto done;
+    }
     if (app->always_animate) {
         reason = "always-animate";
         goto done;
