@@ -9,6 +9,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -58,6 +59,7 @@ while True:
         log.flush()
         command = request["cmd"]
         reply = {"status": "ok"}
+        crash = False
         if command == "load":
             showing = not request.get("prepare")
             if request.get("once"):
@@ -66,6 +68,12 @@ while True:
             state["eof"] = False
             state.update(has_transition=bool(request.get("from")), transition_busy=False,
                          transition_done=False)
+            # A file that kills the decoder: the load is accepted, then the
+            # renderer dies before it is ready. The second time it dies before
+            # it answers the load at all.
+            crash = "crash" in request["path"]
+            if crash and (root / "commands.jsonl").read_text().count("crash.mp4") == 2:
+                os._exit(1)
             if "reject" in request["path"]:
                 reply = {"status": "error", "message": "rejected"}
             elif "slow" in request["path"]:
@@ -121,6 +129,8 @@ while True:
             client.sendall(json.dumps(reply).encode() + b"\\n")
         except BrokenPipeError:
             pass
+        if crash:
+            os._exit(1)
 """
 
 
@@ -144,6 +154,40 @@ def check(condition, message, detail=""):
         sys.exit(1)
 
 
+class Hyprland:
+    def __init__(self, root):
+        directory = root / "hypr/test"
+        directory.mkdir(parents=True)
+        self.events = socket.socket(socket.AF_UNIX)
+        self.events.bind(str(directory / ".socket2.sock"))
+        self.events.listen()
+        self.events.settimeout(10)
+        self.commands = socket.socket(socket.AF_UNIX)
+        self.commands.bind(str(directory / ".socket.sock"))
+        self.commands.listen()
+        self.commands.settimeout(0.1)
+        self.stopped = threading.Event()
+        self.thread = threading.Thread(target=self.serve, daemon=True)
+        self.thread.start()
+
+    def serve(self):
+        while not self.stopped.is_set():
+            try:
+                client, _ = self.commands.accept()
+            except socket.timeout:
+                continue
+            with client:
+                client.settimeout(1)
+                request = client.recv(4096)
+                client.sendall(b'{"int":1}' if request.startswith(b"j/getoption") else b"[]")
+
+    def close(self):
+        self.stopped.set()
+        self.thread.join(timeout=2)
+        self.commands.close()
+        self.events.close()
+
+
 def main():
     owed = Path(sys.argv[1]).resolve()
     owe = Path(sys.argv[2]).resolve()
@@ -159,6 +203,7 @@ def main():
         (root / "good.mp4").write_bytes(b"test")
         (root / "reject.mp4").write_bytes(b"not a video")
         (root / "bad.mp4").write_bytes(b"test")
+        (root / "crash.mp4").write_bytes(b"test")
         (root / "still.png").write_bytes(b"test")
         (root / "slow.png").write_bytes(b"test")
         (current / "background").symlink_to(root / "good.mp4")
@@ -167,6 +212,7 @@ def main():
         shell_stub = bin_dir / "omarchy-shell"
         shell_stub.write_text(
             "#!/bin/sh\nprintf '%s timeout=%s\\n' \"$*\" \"$OMARCHY_SHELL_IPC_TIMEOUT\" >>\"$OWE_TEST_SHELL_LOG\"\n"
+            "if [ -e \"$XDG_RUNTIME_DIR/suspend-fail\" ] && { [ \"$4\" = false ] || { [ \"$2\" = setSuspended ] && [ \"$3\" = true ]; }; }; then exit 1; fi\n"
             "if [ -e \"$OWE_TEST_SHELL_FAIL\" ] && { [ \"$4\" = true ] || { [ \"$2\" = setSuspended ] && [ \"$3\" = false ]; }; }; then exit 1; fi\n"
             "exit 0\n")
         shell_stub.chmod(0o755)
@@ -178,14 +224,28 @@ def main():
         env["OWE_TEST_SHELL_LOG"] = str(shell_log)
         env["OWE_TEST_SHELL_FAIL"] = str(root / "shell-fail")
         env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
-        env.pop("HYPRLAND_INSTANCE_SIGNATURE", None)
+        env["HYPRLAND_INSTANCE_SIGNATURE"] = "test"
+        hypr = Hyprland(root)
         daemon_socket = root / "custom/control.sock"
         render_socket = root / "custom/render.sock"
         cli = [str(owe), "--socket", str(daemon_socket)]
         with (root / "daemon.log").open("w") as log:
             daemon = subprocess.Popen([str(root / "owed"), "--socket", str(daemon_socket)],
                                       env=env, stdout=log, stderr=log)
+            events = None
             try:
+                events, _ = hypr.events.accept()
+                def suspended_calls():
+                    return shell_log.read_text().count("background setSuspended true")
+
+                def wait_suspended(count):
+                    deadline = time.monotonic() + 8
+                    while time.monotonic() < deadline:
+                        if shell_log.exists() and suspended_calls() >= count:
+                            return
+                        time.sleep(0.02)
+                    check(False, "restarted shell is suspended again", shell_log.read_text())
+
                 deadline = time.monotonic() + 10
                 while not render_socket.exists():
                     if daemon.poll() is not None or time.monotonic() > deadline:
@@ -213,6 +273,34 @@ def main():
                 check(disable, "daemon disabled the shell background for the video")
                 check("setSuspended true timeout=4s" in text,
                       "the shell gets longer than omarchy-shell's default to answer", text)
+                before_restart = suspended_calls()
+                commands_before_restart = commands_path.read_text().splitlines()
+                events.sendall(b"openlayer>>unrelated\nopenlayer>>omarchy-background-extra\n")
+                time.sleep(0.1)
+                check(suspended_calls() == before_restart, "unrelated layers leave the shell alone")
+                events.sendall(b"openlayer>>omarchy-back")
+                time.sleep(0.05)
+                events.sendall(b"ground\n")
+                wait_suspended(before_restart + 1)
+                before_repeat = suspended_calls()
+                events.sendall(b"openlayer>>omarchy-background\n")
+                wait_suspended(before_repeat + 1)
+                (root / "suspend-fail").touch()
+                before_failure = suspended_calls()
+                events.sendall(b"openlayer>>omarchy-background\n")
+                wait_suspended(before_failure + 1)
+                # The replacement may draw its layer before its IPC is ready.
+                # A failed call must be retried even without another event.
+                deadline = time.monotonic() + 5
+                while "shell background disable failed" not in (root / "daemon.log").read_text():
+                    check(time.monotonic() < deadline, "the shell failure reached the daemon")
+                    time.sleep(0.02)
+                (root / "suspend-fail").unlink()
+                wait_suspended(before_failure + 2)
+                new_commands = [json.loads(line) for line in commands_path.read_text().splitlines()
+                                [len(commands_before_restart):]]
+                check(not any(command["cmd"] in ("load", "fade") for command in new_commands),
+                      "shell restart does not reload the video or resend its fade", json.dumps(new_commands))
                 result = subprocess.run(cli + ["status"], env=env, capture_output=True, text=True, timeout=5)
                 check(result.returncode == 0 and json.loads(result.stdout)["status"] == "ok",
                       "the CLI reaches a custom daemon socket", result.stderr)
@@ -271,6 +359,39 @@ def main():
                 check(status["media_ready"] is True and status["loaded_path"].endswith("good.mp4"),
                       "last good media is loaded and ready", json.dumps(status))
 
+                # A video that kills the renderer each time it loads is given
+                # up on after a few restarts, and the last good video comes back.
+                def loads_of(name):
+                    requests = map(json.loads, commands_path.read_text().splitlines())
+                    return [request["path"] for request in requests
+                            if request["cmd"] == "load" and request["path"].endswith(name)]
+                good_loads = len(loads_of("/good.mp4"))
+                check(call(daemon_socket, "set", path=str(root / "crash.mp4"))["status"] == "ok",
+                      "daemon accepts a video that crashes the renderer")
+                # The renderer after the second death misses the start wait,
+                # and that death must count all the same.
+                deadline = time.monotonic() + 10
+                while time.monotonic() < deadline and len(loads_of("/crash.mp4")) < 2:
+                    time.sleep(0.05)
+                (root / "slow-start").write_text("8")
+                deadline = time.monotonic() + 30
+                while time.monotonic() < deadline:
+                    status = call(daemon_socket, "status")
+                    if (status["failed_path"].endswith("crash.mp4") and status["media_ready"] and
+                            status["loaded_path"].endswith("good.mp4")):
+                        break
+                    time.sleep(0.2)
+                check(status["failed_path"].endswith("crash.mp4"),
+                      "a video that keeps crashing the renderer is reported failed", json.dumps(status))
+                check(status["media_ready"] and status["loaded_path"].endswith("good.mp4") and
+                      len(loads_of("/good.mp4")) > good_loads,
+                      "the daemon goes back to the last good video after the crashes", json.dumps(status))
+                crashes = len(loads_of("/crash.mp4"))
+                # A restart comes two seconds after a death, so this would see another load.
+                time.sleep(3)
+                check(len(loads_of("/crash.mp4")) == crashes == 3,
+                      "the crashing video is not loaded again", f"{len(loads_of('/crash.mp4'))} loads")
+
                 (root / "shell-fail").touch()
                 # A still with a theme loop beside it plays the loop in its place.
                 (root / "backgrounds/loops").mkdir(parents=True)
@@ -290,6 +411,47 @@ def main():
                 check(looped, "a still with a theme loop plays the loop")
                 check(os.readlink(current / "background").endswith("backgrounds/road.png"),
                       "the background link keeps naming the still")
+                check(call(daemon_socket, "config")["loops_mode"] == "auto",
+                      "default loops_mode is auto")
+
+                # [loops] mode = "off" in loops.toml (even with no config.toml)
+                # hands the loop back to its still, and mode = "on" or removing
+                # loops.toml brings it back on reload-config.
+                loops_config = root / "owe/loops.toml"
+                loops_config.parent.mkdir(parents=True, exist_ok=True)
+                loops_config.write_text('[loops]\nmode = "off"\n')
+                check(call(daemon_socket, "reload-config")["status"] == "ok",
+                      "daemon reloads loops mode off from loops.toml")
+                check(call(daemon_socket, "config")["loops_mode"] == "off",
+                      "config reports loops_mode off")
+                still_restored = False
+                deadline = time.monotonic() + 8
+                while time.monotonic() < deadline:
+                    if call(daemon_socket, "status")["source_path"].endswith("backgrounds/road.png"):
+                        still_restored = True
+                        break
+                    time.sleep(0.1)
+                check(still_restored, "loops mode off gives way to the still")
+
+                loops_config.write_text('[loops]\nmode = "on"\n')
+                check(call(daemon_socket, "reload-config")["status"] == "ok",
+                      "daemon reloads loops mode on")
+                check(call(daemon_socket, "config")["loops_mode"] == "on",
+                      "config reports loops_mode on")
+                restarted_loop = False
+                deadline = time.monotonic() + 8
+                while time.monotonic() < deadline:
+                    if call(daemon_socket, "status")["source_path"].endswith("backgrounds/loops/road.mp4"):
+                        restarted_loop = True
+                        break
+                    time.sleep(0.1)
+                check(restarted_loop, "loops mode on resumes the theme loop")
+
+                loops_config.unlink()
+                check(call(daemon_socket, "reload-config")["status"] == "ok",
+                      "daemon reloads after removing loops.toml")
+                check(call(daemon_socket, "config")["loops_mode"] == "auto",
+                      "removing loops.toml restores loops_mode auto")
 
                 # An intro still plays from a still whose loop is playing, and
                 # the loop comes back once the intro ends.
@@ -395,6 +557,10 @@ def main():
                     time.sleep(0.1)
                 check(status["engine"] == "shell", "daemon reports the shell engine",
                       json.dumps(status))
+                before_still = suspended_calls()
+                events.sendall(b"openlayer>>omarchy-background\n")
+                time.sleep(0.1)
+                check(suspended_calls() == before_still, "a shell-owned still is never suspended")
                 renderer_parked = False
                 deadline = time.monotonic() + 5
                 while time.monotonic() < deadline:
@@ -591,6 +757,9 @@ def main():
                 except subprocess.TimeoutExpired:
                     daemon.kill()
                     daemon.wait()
+                if events is not None:
+                    events.close()
+                hypr.close()
     print("daemon pause after failed load passed")
 
 

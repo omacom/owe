@@ -128,13 +128,14 @@ static void handle_config(struct owe_ipc_client *c) {
     }
     if (asprintf(&line,
                  "{\"status\":\"ok\",\"pause_fullscreen\":%s,\"pause_occupied_workspace\":%s,"
-                 "\"battery_poster\":%s,\"battery_mode\":\"%s\","
+                 "\"battery_poster\":%s,\"battery_mode\":\"%s\",\"loops_mode\":\"%s\","
                  "\"gif_fps\":%d,\"gif_crf\":%d,"
                  "\"max_width\":%d,\"max_height\":%d,\"cache_max_mb\":%d,"
                  "\"fade_ms\":%d,\"blocklist_count\":%d,\"blocklist\":%s}",
                  app->config.pause_fullscreen ? "true" : "false",
                  app->config.pause_occupied_workspace ? "true" : "false",
                  app->config.battery_poster ? "true" : "false", app->config.battery_mode,
+                 app->config.loops_mode,
                  app->config.gif_fps,
                  app->config.gif_crf, app->config.transcode_max_width,
                  app->config.transcode_max_height, app->config.cache_max_mb,
@@ -289,10 +290,8 @@ static void handle_command(void *context, struct owe_ipc_client *c, const char *
             send_err(c, "missing value");
         }
     } else if (strcmp(cmd, "reload-config") == 0) {
-        char path[4096];
         owe_config_t next;
-        owe_config_defaults(&next);
-        if (owe_config_path(path, sizeof(path)) == 0 && owe_config_load(&next, path) == 0) {
+        if (owe_config_load_default(&next) == 0) {
             app->config = next;
             owed_transcode_set_cache_limit(app->config.cache_max_mb);
             owed_supervisor_fade(app->supervisor, app->config.fade_ms);
