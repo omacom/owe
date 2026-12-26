@@ -1,5 +1,5 @@
 project('owe', 'c',
-  version : '0.2.23',
+  version : '0.2.24',
   license : 'MIT',
   default_options : [
     'c_std=gnu11',
