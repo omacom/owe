@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # The daemon must keep pause policy in control of the renderer after a load
 # fails: the renderer keeps the previous media, so pause still has to reach it.
+import fcntl
 import json
 import os
 import shutil
@@ -815,6 +816,36 @@ def main():
                 if events is not None:
                     events.close()
                 hypr.close()
+
+        # A daemon that crashed or was killed never gave the background back,
+        # so the unit's ExecStopPost does it, as systemd runs it after the stop.
+        unit = (Path(__file__).resolve().parent.parent / "systemd/owed.service").read_text()
+        stop_post = [line.split("=", 1)[1] for line in unit.splitlines() if line.startswith("ExecStopPost=")]
+        check(len(stop_post) == 1 and stop_post[0].startswith("-%h/.local/bin/owed "),
+              "the unit gives the background back after owed stops", unit)
+        command = [str(root / "owed")] + stop_post[0].split()[1:]
+        lock = (root / "owe/owed.lock").open("a")
+        # systemd reports a SIGHUP death as success, but owed does not handle
+        # SIGHUP, so only a daemon that exited by itself handed it back.
+        for result, code, locked, handed_back, case in (
+                ("signal", "killed", False, True, "after a crash"),
+                ("core-dump", "dumped", False, True, "after a core dump"),
+                ("success", "killed", False, True, "after a SIGHUP"),
+                ("success", "exited", False, False, "after a clean stop"),
+                ("exit-code", "exited", True, False, "while another owed holds the lock")):
+            if locked:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            before = shell_log.read_text() if shell_log.exists() else ""
+            reply = subprocess.run(command, env=dict(env, SERVICE_RESULT=result, EXIT_CODE=code),
+                                   capture_output=True, text=True, timeout=15)
+            if locked:
+                fcntl.flock(lock, fcntl.LOCK_UN)
+            added = (shell_log.read_text() if shell_log.exists() else "")[len(before):]
+            check(reply.returncode == 0, f"ExecStopPost succeeds {case}", reply.stderr)
+            check(("background setSuspended false" in added) == handed_back,
+                  f"ExecStopPost {'gives' if handed_back else 'leaves'} the background "
+                  f"{'back to the shell' if handed_back else 'alone'} {case}", added)
+        lock.close()
     print("daemon pause after failed load passed")
 
 
