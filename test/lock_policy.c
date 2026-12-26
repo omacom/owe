@@ -6,7 +6,7 @@
 
 struct owed_power { bool locked; bool sleeping; bool battery; int fd; int64_t retry_at; };
 struct owed_hypr { bool locked; bool off; bool fullscreen; bool screensaver; int event_fd; int monitor_refreshes; };
-struct owed_supervisor { int starts; int stops; bool feeding; bool paused; bool fail_start; bool fail_load; int loads; bool down; bool last_hold; bool late_ready; };
+struct owed_supervisor { int starts; int stops; bool feeding; bool paused; bool fail_start; bool fail_load; bool reject_load; int loads; bool down; bool last_hold; bool late_ready; };
 static char covered_names[1024];
 static int skip_sends;
 static char supervisor_reply[1024] = "{\"status\":\"ok\"}";
@@ -64,6 +64,7 @@ int owed_supervisor_load(struct owed_supervisor *s, const char *path, const char
                          const char *from, bool hold) {
     s->loads++; (void)path; (void)kind; (void)from;
     s->last_hold = hold;
+    if (s->reject_load) return OWED_LOAD_REJECTED;
     return s->fail_load ? -1 : 0;
 }
 int owed_supervisor_ensure_running(struct owed_supervisor *s) {
@@ -1215,6 +1216,47 @@ int main(void) {
         CHECK(daemon_poll_timeout_ms(now, 0, false, false) == 5);
         g_app.intro_active = 0;
         g_app.intro_phase = OWE_INTRO_IDLE;
+    }
+
+    {
+        /* A refused load is over, so a renderer that dies later did not die
+         * of that file. One that never answered may have. */
+        renderer.down = false;
+        renderer.fail_start = false;
+        g_app.engine = OWE_ENGINE_RENDERER;
+        g_app.loop_still[0] = '\0';
+        strcpy(g_app.source_path, "/video.mp4");
+        strcpy(g_app.source_kind, "video");
+        for (int refused = 1; refused >= 0; refused--) {
+            renderer.reject_load = refused;
+            renderer.fail_load = !refused;
+            g_app.loaded_path[0] = '\0';
+            g_death_pending = false;
+            g_crash_count = 0;
+            CHECK(load_if_needed("/video.mp4", "video") == -1);
+            note_renderer_death();
+            CHECK(g_crash_count == (refused ? 0 : 1));
+        }
+        renderer.reject_load = renderer.fail_load = false;
+
+        /* A battery poster that keeps killing the renderer fails as the
+         * poster, also when the laptop is plugged in before the replacement
+         * renderer is up, so the video itself still plays. */
+        g_app.config.battery_poster = true;
+        g_app.always_animate = false;
+        power.battery = true;
+        g_crash_count = 0;
+        for (int i = 0; i < RENDER_CRASH_LIMIT; i++) {
+            g_app.loaded_path[0] = '\0';
+            g_death_pending = false;
+            CHECK(load_if_needed("/poster.png", "still") == 0);
+            note_renderer_death();
+        }
+        CHECK(g_crash_count == RENDER_CRASH_LIMIT);
+        power.battery = false;
+        on_renderer_replaced();
+        CHECK(!*g_app.fail_path);
+        g_app.config.battery_poster = false;
     }
 
     owed_policy_free(g_app.policy);
