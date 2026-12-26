@@ -5,7 +5,7 @@
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #x); exit(1); } } while (0)
 
 struct owed_power { bool locked; bool sleeping; bool battery; int fd; int64_t retry_at; };
-struct owed_hypr { bool locked; bool off; bool fullscreen; int event_fd; int monitor_refreshes; };
+struct owed_hypr { bool locked; bool off; bool fullscreen; bool screensaver; int event_fd; int monitor_refreshes; };
 struct owed_supervisor { int starts; int stops; bool feeding; bool paused; bool fail_start; bool fail_load; int loads; bool down; bool last_hold; bool late_ready; };
 static char covered_names[1024];
 static int skip_sends;
@@ -41,6 +41,7 @@ int64_t owed_power_retry_at_ms(struct owed_power *p) { return p && p->fd < 0 ? p
 bool owed_hypr_locked(struct owed_hypr *h) { return h && h->locked; }
 bool owed_hypr_all_monitors_off(struct owed_hypr *h) { return h && h->off; }
 bool owed_hypr_any_fullscreen(struct owed_hypr *h) { return h && h->fullscreen; }
+bool owed_hypr_screensaver(struct owed_hypr *h) { return h && h->screensaver; }
 bool owed_hypr_any_window_visible(struct owed_hypr *h) { (void)h; return false; }
 bool owed_hypr_animations_off(struct owed_hypr *h) { (void)h; return false; }
 int owed_hypr_event_fd(struct owed_hypr *h) { return h ? h->event_fd : -1; }
@@ -175,6 +176,37 @@ int main(void) {
     CHECK(strcmp(owed_policy_reason(g_app.policy), "always-animate") == 0);
     g_app.always_animate = false;
     owed_policy_recompute(g_app.policy);
+
+    /* A fullscreen screensaver overlay pauses video, also with always-animate,
+     * and resumes cleanly once the overlay closes. */
+    hypr.locked = false;
+    apply();
+    CHECK(!owed_policy_should_pause(g_app.policy) && !renderer.paused);
+    hypr.screensaver = true;
+    apply();
+    CHECK(owed_policy_should_pause(g_app.policy));
+    CHECK(strcmp(owed_policy_reason(g_app.policy), "screensaver") == 0);
+    CHECK(renderer.paused);
+    g_app.always_animate = true;
+    apply();
+    CHECK(owed_policy_should_pause(g_app.policy));
+    CHECK(strcmp(owed_policy_reason(g_app.policy), "screensaver") == 0);
+    CHECK(renderer.paused);
+    hypr.off = true;
+    apply();
+    CHECK(strcmp(owed_policy_reason(g_app.policy), "dpms-off") == 0);
+    hypr.off = false;
+    hypr.screensaver = false;
+    apply();
+    CHECK(!owed_policy_should_pause(g_app.policy));
+    CHECK(strcmp(owed_policy_reason(g_app.policy), "always-animate") == 0);
+    CHECK(!renderer.paused);
+    g_app.always_animate = false;
+    apply();
+    CHECK(!owed_policy_should_pause(g_app.policy));
+    CHECK(strcmp(owed_policy_reason(g_app.policy), "visible") == 0);
+    hypr.locked = true;
+    apply();
 
     finish_media("/still.png", "still");
     CHECK(!renderer.feeding && !g_app.render_feeding);
@@ -525,13 +557,19 @@ int main(void) {
     CHECK(g_app.engine == OWE_ENGINE_SHELL);
     power.locked = false;
 
-    /* A fullscreen window and an explicit stop also interrupt. */
+    /* A fullscreen window, screensaver, and an explicit stop also interrupt. */
     strcpy(supervisor_reply, "{\"status\":\"ok\",\"ready\":true,\"error\":\"\",\"eof\":false}");
     CHECK(owed_app_start_intro("/intro.mp4", true, false) == 0);
     hypr.fullscreen = true;
     owed_app_poll_intro();
     CHECK(!owed_app_intro_active());
     hypr.fullscreen = false;
+    CHECK(owed_app_start_intro("/intro.mp4", true, false) == 0);
+    hypr.screensaver = true;
+    owed_app_poll_intro();
+    CHECK(!owed_app_intro_active());
+    CHECK(owed_app_start_intro("/intro.mp4", true, false) != 0);
+    hypr.screensaver = false;
     CHECK(owed_app_start_intro("/intro.mp4", true, false) == 0);
     owed_app_stop_intro("intro cancelled");
     CHECK(!owed_app_intro_active());

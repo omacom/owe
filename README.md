@@ -197,16 +197,17 @@ and sleep. Reasons in priority order:
 2. `sleep` pauses playback before suspend.
 3. `dpms-off` applies when every connected monitor reports a known off state.
    Missing DRM data falls back to Hyprland state.
-4. `always-animate` bypasses the automatic pause rules below it.
-5. `idle` pause from the `owe-idle` helper.
-6. `locked` follows logind or Hyprland session state.
-7. `battery` holds or replaces playback while on battery. Off by default.
+4. `screensaver` applies when an `org.omarchy.screensaver` overlay layer is active.
+5. `always-animate` bypasses the automatic pause rules below it.
+6. `idle` pause from the `owe-idle` helper.
+7. `locked` follows logind or Hyprland session state.
+8. `battery` holds or replaces playback while on battery. Off by default.
    Set `battery_mode = "pause"` to hold the current frame, or
    `battery_mode = "poster"` to show a still poster. `battery_poster = true`
    is the same as poster mode.
-8. `blocklist` while a listed process runs. Off by default.
-9. `fullscreen` applies when fullscreen windows cover all active outputs. Hidden workspaces do not count.
-10. `occupied` applies when all active outputs have visible windows. Off by default, enable with
+9. `blocklist` while a listed process runs. Off by default.
+10. `fullscreen` applies when fullscreen windows cover all active outputs. Hidden workspaces do not count.
+11. `occupied` applies when all active outputs have visible windows. Off by default, enable with
    `occupied_workspace = true` to save power on busy desktops.
 
 Idle pauses are optional. Wire the `owe-idle` helper into `hypridle`
@@ -214,7 +215,7 @@ and it sets the idle pause. `owe resume` clears only the manual pause,
 so an idle resume never releases a manual pause.
 
 To bypass automatic pause rules, run `owe always-animate on`.
-Manual pause, sleep and DPMS off still take precedence.
+Manual pause, sleep, DPMS off and screensaver still take precedence.
 
 A locked session can keep video moving through the muted lock feed instead
 of the desktop layer. The feed honors manual pause, sleep, DPMS, idle,

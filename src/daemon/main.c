@@ -818,7 +818,8 @@ int owed_app_start_intro(const char *path, bool from_still, bool hold) {
     if ((app->power && owed_power_locked(app->power)) ||
         (app->hypr && owed_hypr_locked(app->hypr)) ||
         (app->power && owed_power_sleeping(app->power)) ||
-        (app->hypr && owed_hypr_any_fullscreen(app->hypr))) {
+        (app->hypr && owed_hypr_any_fullscreen(app->hypr)) ||
+        (app->hypr && owed_hypr_screensaver(app->hypr))) {
         return -1;
     }
     prepared = !from_still && shell_has_still && prepared_intro_matches(path);
@@ -1006,7 +1007,8 @@ void owed_app_poll_intro(void) {
     if ((app->power && owed_power_locked(app->power)) ||
         (app->hypr && owed_hypr_locked(app->hypr)) ||
         (app->power && owed_power_sleeping(app->power)) ||
-        (app->hypr && owed_hypr_any_fullscreen(app->hypr))) {
+        (app->hypr && owed_hypr_any_fullscreen(app->hypr)) ||
+        (app->hypr && owed_hypr_screensaver(app->hypr))) {
         intro_finish("intro interrupted");
         return;
     }
