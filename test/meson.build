@@ -21,6 +21,13 @@ power_test = executable('owe-power-test',
   dependencies : libsystemd_dep)
 test('power', power_test)
 
+hypr_test = executable('owe-hypr-test',
+  files('hypr.c', '../src/common/common_ipc.c'),
+  include_directories : [common_inc, yyjson_inc, include_directories('../src/daemon')],
+  c_args : ['-ffunction-sections', '-fdata-sections'],
+  link_args : ['-Wl,--gc-sections'])
+test('hypr', hypr_test)
+
 egl_context_test = executable('owe-egl-context-test',
   files('egl_context.c', '../src/common/log.c'),
   include_directories : [common_inc, include_directories('../src/render')],
