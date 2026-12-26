@@ -1073,7 +1073,7 @@ int main(void) {
         CHECK(daemon_poll_timeout_ms(now, 0, false, false) == -1);
 
         /* process_theme_loop respects [loops] mode across battery and AC. */
-        g_app.loop_at_ms = now - 1;
+        g_app.loop_at_ms = monotonic_ms() - 1;
         strcpy(g_app.source_path, "/still.png");
         strcpy(g_app.source_kind, "still");
         g_app.loop_still[0] = '\0';
