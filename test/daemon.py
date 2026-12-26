@@ -58,6 +58,7 @@ while True:
         log.flush()
         command = request["cmd"]
         reply = {"status": "ok"}
+        crash = False
         if command == "load":
             showing = not request.get("prepare")
             if request.get("once"):
@@ -66,6 +67,12 @@ while True:
             state["eof"] = False
             state.update(has_transition=bool(request.get("from")), transition_busy=False,
                          transition_done=False)
+            # A file that kills the decoder: the load is accepted, then the
+            # renderer dies before it is ready. The second time it dies before
+            # it answers the load at all.
+            crash = "crash" in request["path"]
+            if crash and (root / "commands.jsonl").read_text().count("crash.mp4") == 2:
+                os._exit(1)
             if "reject" in request["path"]:
                 reply = {"status": "error", "message": "rejected"}
             elif "slow" in request["path"]:
@@ -121,6 +128,8 @@ while True:
             client.sendall(json.dumps(reply).encode() + b"\\n")
         except BrokenPipeError:
             pass
+        if crash:
+            os._exit(1)
 """
 
 
@@ -159,6 +168,7 @@ def main():
         (root / "good.mp4").write_bytes(b"test")
         (root / "reject.mp4").write_bytes(b"not a video")
         (root / "bad.mp4").write_bytes(b"test")
+        (root / "crash.mp4").write_bytes(b"test")
         (root / "still.png").write_bytes(b"test")
         (root / "slow.png").write_bytes(b"test")
         (current / "background").symlink_to(root / "good.mp4")
@@ -270,6 +280,39 @@ def main():
                       json.dumps(status))
                 check(status["media_ready"] is True and status["loaded_path"].endswith("good.mp4"),
                       "last good media is loaded and ready", json.dumps(status))
+
+                # A video that kills the renderer each time it loads is given
+                # up on after a few restarts, and the last good video comes back.
+                def loads_of(name):
+                    requests = map(json.loads, commands_path.read_text().splitlines())
+                    return [request["path"] for request in requests
+                            if request["cmd"] == "load" and request["path"].endswith(name)]
+                good_loads = len(loads_of("/good.mp4"))
+                check(call(daemon_socket, "set", path=str(root / "crash.mp4"))["status"] == "ok",
+                      "daemon accepts a video that crashes the renderer")
+                # The renderer after the second death misses the start wait,
+                # and that death must count all the same.
+                deadline = time.monotonic() + 10
+                while time.monotonic() < deadline and len(loads_of("/crash.mp4")) < 2:
+                    time.sleep(0.05)
+                (root / "slow-start").write_text("8")
+                deadline = time.monotonic() + 30
+                while time.monotonic() < deadline:
+                    status = call(daemon_socket, "status")
+                    if (status["failed_path"].endswith("crash.mp4") and status["media_ready"] and
+                            status["loaded_path"].endswith("good.mp4")):
+                        break
+                    time.sleep(0.2)
+                check(status["failed_path"].endswith("crash.mp4"),
+                      "a video that keeps crashing the renderer is reported failed", json.dumps(status))
+                check(status["media_ready"] and status["loaded_path"].endswith("good.mp4") and
+                      len(loads_of("/good.mp4")) > good_loads,
+                      "the daemon goes back to the last good video after the crashes", json.dumps(status))
+                crashes = len(loads_of("/crash.mp4"))
+                # A restart comes two seconds after a death, so this would see another load.
+                time.sleep(3)
+                check(len(loads_of("/crash.mp4")) == crashes == 3,
+                      "the crashing video is not loaded again", f"{len(loads_of('/crash.mp4'))} loads")
 
                 (root / "shell-fail").touch()
                 # A still with a theme loop beside it plays the loop in its place.
