@@ -987,6 +987,46 @@ int main(void) {
         CHECK(!strcmp(g_app.loaded_path, "/return.mp4"));
     }
 
+    /* With every screen off the renderer draws no first frame, so that video
+     * waits for a screen instead of running out of time (#82). The daemon
+     * wakes only for its tick meanwhile, and the end of the renderer's warm
+     * time leaves the load alone. */
+    {
+        int stops = renderer.stops;
+        int64_t now = monotonic_ms();
+        strcpy(supervisor_reply, "{\"status\":\"ok\",\"ready\":false,\"error\":\"\"}");
+        hypr.off = true;
+        g_app.media_deadline_ms = now - 1;
+        g_app.renderer_warm_until_ms = now - 1;
+        check_media_ready();
+        process_shell_handoff();
+        CHECK(g_app.handoff_pending && !*g_app.fail_path && renderer.stops == stops);
+        CHECK(daemon_poll_timeout_ms(now, now, false, false) == 2000);
+        /* Once a screen is on, the video gets a full fresh deadline to start,
+         * even if the previous deadline had already expired while off. */
+        hypr.off = false;
+        g_app.media_deadline_ms = now - 1;
+        check_media_ready();
+        CHECK(g_app.handoff_pending && !*g_app.fail_path);
+        CHECK(g_app.media_deadline_ms >= monotonic_ms() + MEDIA_READY_TIMEOUT_MS - 100);
+        CHECK(daemon_poll_timeout_ms(now, now, false, false) == 5);
+        g_app.media_deadline_ms = now - 1;
+        check_media_ready();
+        CHECK(!g_app.handoff_pending && !strcmp(g_app.fail_path, "/return.mp4"));
+    }
+
+    /* A rejected load has no first frame to wait for. */
+    {
+        int stops = renderer.stops;
+        renderer.fail_load = true;
+        g_app.renderer_warm_until_ms = monotonic_ms() - 1;
+        owed_app_on_background_changed("/rejected.mp4");
+        renderer.fail_load = false;
+        CHECK(!strcmp(g_app.fail_path, "/rejected.mp4"));
+        process_shell_handoff();
+        CHECK(renderer.stops == stops + 1);
+    }
+
     /* A warm request whose renderer needed longer than the start wait. When
      * its socket appears, the shell still keeps the still, so the renderer
      * gets a warm time and stops when the session locks. */
