@@ -167,6 +167,17 @@ int owe_config_path(char *buf, size_t len) {
     return 0;
 }
 
+int owe_loops_config_path(char *buf, size_t len) {
+    char cfg[PATH_MAX];
+    if (owe_xdg_config_home(cfg, sizeof(cfg)) != 0) {
+        return -1;
+    }
+    if (snprintf(buf, len, "%s/owe/loops.toml", cfg) >= (int)len) {
+        return -1;
+    }
+    return 0;
+}
+
 int owe_transcode_cache_dir(char *buf, size_t len) {
     char cache[PATH_MAX];
     if (owe_xdg_cache_home(cache, sizeof(cache)) != 0) {

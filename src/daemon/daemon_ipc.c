@@ -67,7 +67,7 @@ static void handle_status(struct owe_ipc_client *c) {
              "\"loaded_path\":%s,\"loaded_kind\":\"%s\","
              "\"job_running\":%s,\"failed_path\":%s,\"media_ready\":%s,\"engine\":\"%s\","
              "\"paused\":%s,\"reason\":\"%s\",\"always_animate\":%s,\"manual_pause\":%s,\"idle_pause\":%s,"
-             "\"fullscreen\":%s,\"window_visible\":%s,\"monitors_off\":%s,\"monitor_count\":%d,"
+             "\"fullscreen\":%s,\"screensaver\":%s,\"window_visible\":%s,\"monitors_off\":%s,\"monitor_count\":%d,"
              "\"on_battery\":%s,\"locked\":%s,\"render_alive\":%s,"
              "\"intro\":%s,\"intro_result\":\"%s\",\"drm_dpms\":%s}",
              source, app->source_kind, loaded, app->loaded_kind,
@@ -79,6 +79,7 @@ static void handle_status(struct owe_ipc_client *c) {
              app->policy && owed_policy_manual_pause(app->policy) ? "true" : "false",
              app->policy && owed_policy_idle_pause(app->policy) ? "true" : "false",
              app->hypr && owed_hypr_any_fullscreen(app->hypr) ? "true" : "false",
+             app->hypr && owed_hypr_screensaver(app->hypr) ? "true" : "false",
              app->hypr && owed_hypr_any_window_visible(app->hypr) ? "true" : "false",
              app->hypr && owed_hypr_all_monitors_off(app->hypr) ? "true" : "false",
              app->hypr ? owed_hypr_monitor_count(app->hypr) : 0,
@@ -128,13 +129,14 @@ static void handle_config(struct owe_ipc_client *c) {
     }
     if (asprintf(&line,
                  "{\"status\":\"ok\",\"pause_fullscreen\":%s,\"pause_occupied_workspace\":%s,"
-                 "\"battery_poster\":%s,\"battery_mode\":\"%s\","
+                 "\"battery_poster\":%s,\"battery_mode\":\"%s\",\"loops_mode\":\"%s\","
                  "\"gif_fps\":%d,\"gif_crf\":%d,"
                  "\"max_width\":%d,\"max_height\":%d,\"cache_max_mb\":%d,"
                  "\"fade_ms\":%d,\"blocklist_count\":%d,\"blocklist\":%s}",
                  app->config.pause_fullscreen ? "true" : "false",
                  app->config.pause_occupied_workspace ? "true" : "false",
                  app->config.battery_poster ? "true" : "false", app->config.battery_mode,
+                 app->config.loops_mode,
                  app->config.gif_fps,
                  app->config.gif_crf, app->config.transcode_max_width,
                  app->config.transcode_max_height, app->config.cache_max_mb,
@@ -253,8 +255,11 @@ static void handle_command(void *context, struct owe_ipc_client *c, const char *
     } else if (strcmp(cmd, "refresh") == 0) {
         char resolved[4096];
         if (owed_watch_resolve_current(resolved, sizeof(resolved)) == 0) {
-            /* A playing intro already ends on this very still. */
-            if (!owed_app_intro_still_is(resolved)) {
+            /* A playing intro already ends on this very still. The theme-set
+             * hook asks after every switch, when the new background usually
+             * plays already; "force", from owe refresh, reloads it anyway. */
+            bool force = yyjson_get_bool(yyjson_obj_get(root, "force"));
+            if (!owed_app_intro_still_is(resolved) && (force || !owed_app_background_is_current(resolved))) {
                 app->source_path[0] = '\0';
                 app->loaded_path[0] = '\0';
                 owed_app_on_background_changed(resolved);
@@ -289,10 +294,8 @@ static void handle_command(void *context, struct owe_ipc_client *c, const char *
             send_err(c, "missing value");
         }
     } else if (strcmp(cmd, "reload-config") == 0) {
-        char path[4096];
         owe_config_t next;
-        owe_config_defaults(&next);
-        if (owe_config_path(path, sizeof(path)) == 0 && owe_config_load(&next, path) == 0) {
+        if (owe_config_load_default(&next) == 0) {
             app->config = next;
             owed_transcode_set_cache_limit(app->config.cache_max_mb);
             owed_supervisor_fade(app->supervisor, app->config.fade_ms);

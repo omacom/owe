@@ -188,11 +188,10 @@ timeouts and parses JSON with vendored `yyjson`. It never spawns
 changes are caught even when Hyprland emits no event.
 
 It uses `sd-bus` for UPower `OnBattery`, logind lock, and
-`PrepareForSleep`. If the initial battery read times out, the daemon
-tries once more after one second unless a battery signal arrives first.
-The retry uses the existing poll deadline and leaves no periodic timer.
-Poster extraction and GIF transcodes run on a worker
-thread and report completion through an eventfd.
+`PrepareForSleep`. It reads them again when UPower or logind takes its bus
+name, so a bus-activated UPower that answers after the daemon starts, or one
+that restarts, is not missed. Poster extraction and GIF transcodes run on a
+worker thread and report completion through an eventfd.
 Cancellation terminates FFmpeg and joins the worker before it frees job memory.
 Only the worker reaps its FFmpeg child.
 Conversions use temporary files and publish complete results with an atomic rename.
@@ -206,6 +205,8 @@ state transitions. A video load reply means the renderer accepted the
 request, so the daemon polls the renderer status until the first frame
 presents. While the shell's still waits for that frame, it polls every 16 ms. A video that fails to decode, or that never presents a frame
 within five seconds, falls back to the last media that proved it plays.
+The renderer draws nothing while every screen is off, so those five seconds start
+once one is on again, and until then only the 2 second tick wakes the daemon.
 The renderer child is reaped on `SIGCHLD` and restarted with the current
 media when it dies. Only the daemon restart path spawns a replacement;
 individual IPC sends fail if the child has exited, preserving state recovery.
