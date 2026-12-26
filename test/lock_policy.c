@@ -85,15 +85,32 @@ int owed_supervisor_fade(struct owed_supervisor *s, int ms) { (void)s; (void)ms;
 static int shell_plugin_calls;
 static bool shell_plugin_enabled;
 static bool shell_plugin_fail;
+static bool shell_plugin_used_enable;
 static int shell_plugin_delay_ms;
+static int shell_verify_calls;
+static enum owed_shell_verify_result shell_verify_result = OWE_SHELL_VERIFY_OK;
 
-int owed_shell_plugin_set(bool enabled) {
+int owed_shell_plugin_set(bool enabled, bool *used_plugin_enable) {
     shell_plugin_calls++;
     shell_plugin_enabled = enabled;
+    if (used_plugin_enable) {
+        *used_plugin_enable = false;
+    }
     if (shell_plugin_delay_ms > 0) {
         usleep((useconds_t)shell_plugin_delay_ms * 1000);
     }
-    return shell_plugin_fail ? -1 : 0;
+    if (shell_plugin_fail) {
+        return -1;
+    }
+    if (used_plugin_enable) {
+        *used_plugin_enable = shell_plugin_used_enable;
+    }
+    return 0;
+}
+
+enum owed_shell_verify_result owed_shell_background_verify(void) {
+    shell_verify_calls++;
+    return shell_verify_result;
 }
 
 int owed_transcode_gif_path(const char *gif_path, int fps, int crf, int max_w, int max_h,
@@ -480,6 +497,8 @@ int main(void) {
     g_app.renderer_retry_at_ms = 0;
     g_app.engine = OWE_ENGINE_SHELL;
     g_app.shell_enabled = 1;
+    g_app.shell_fallback = false;
+    g_app.shell_verify_left = 0;
     shell_plugin_enabled = true;
     shell_plugin_calls = 0;
     renderer.starts = 0;
@@ -1137,6 +1156,179 @@ int main(void) {
         CHECK(daemon_poll_timeout_ms(now, 0, false, false) == 5);
         g_app.intro_active = 0;
         g_app.intro_phase = OWE_INTRO_IDLE;
+    }
+
+    /* Handoff back to the shell after renderer fallback verifies boundedly
+     * before parking, recovers on lost ack, reverts on exhaustion, and leaves
+     * ordinary successful handoffs and idle sleep untouched (#71). */
+    {
+        strcpy(g_app.source_path, "/fallback-verify.png");
+        strcpy(g_app.source_kind, "still");
+        g_app.handoff_pending = false;
+        g_app.intro_active = 0;
+        g_app.engine = OWE_ENGINE_NONE;
+        g_app.shell_enabled = -1;
+        g_app.shell_start_until_ms = 0;
+        g_app.shell_retry_at_ms = 0;
+        g_app.renderer_retry_at_ms = 0;
+        g_app.renderer_warm_until_ms = 0;
+        g_app.shell_fallback = false;
+        g_app.shell_verify_left = 0;
+        g_app.loaded_path[0] = '\0';
+        g_app.loaded_kind[0] = '\0';
+        renderer.down = false;
+        renderer.fail_start = false;
+        renderer.fail_load = false;
+        strcpy(supervisor_reply, "{\"status\":\"ok\"}");
+
+        /* Enter still fallback on the renderer. */
+        shell_plugin_fail = true;
+        owed_app_apply_policy();
+        CHECK(g_app.engine == OWE_ENGINE_RENDERER && g_app.shell_fallback);
+
+        /* Returning shell A acks enable, then shell B reports disabled. */
+        shell_plugin_fail = false;
+        shell_plugin_used_enable = true;
+        g_app.shell_retry_at_ms = 0;
+        shell_plugin_calls = 0;
+        shell_verify_calls = 0;
+        owed_app_apply_policy();
+        CHECK(g_app.engine == OWE_ENGINE_SHELL && g_app.shell_verify_left == SHELL_HANDOFF_VERIFY_TRIES);
+        CHECK(shell_plugin_calls == 1 && g_app.shell_stop_at_ms > monotonic_ms());
+
+        /* Verification sees disabled: must not park, must retry enable on B. */
+        supervisor_last[0] = '\0';
+        shell_verify_result = OWE_SHELL_VERIFY_DISABLED;
+        g_app.shell_stop_at_ms = monotonic_ms() - 1;
+        process_shell_handoff();
+        CHECK(shell_verify_calls == 1 && shell_plugin_calls == 2);
+        CHECK(strstr(supervisor_last, "\"cmd\":\"park\"") == NULL);
+        CHECK(g_app.engine == OWE_ENGINE_SHELL && g_app.shell_stop_at_ms > monotonic_ms());
+
+        /* Warm and intro preparation must be rejected while handoff
+         * verification is pending, without clearing verification or arming the
+         * warm timer, and lock/warm-timer paths must not stop the renderer. */
+        {
+            char intro[] = "/tmp/owe-verify-intro-XXXXXX";
+            int fd = mkstemp(intro);
+            int64_t stop_at = g_app.shell_stop_at_ms;
+            int verify_left = g_app.shell_verify_left;
+            int stops = renderer.stops;
+            CHECK(fd >= 0);
+            close(fd);
+            supervisor_last[0] = '\0';
+            CHECK(owed_app_warm_renderer() == -1);
+            CHECK(g_app.shell_verify_left == verify_left && g_app.shell_stop_at_ms == stop_at);
+            CHECK(g_app.renderer_warm_until_ms == 0);
+            CHECK(owed_app_prepare_intro(intro) == -1);
+            CHECK(g_app.shell_verify_left == verify_left && g_app.shell_stop_at_ms == stop_at);
+            CHECK(g_app.renderer_warm_until_ms == 0 && !g_app.intro_prepared);
+            CHECK(supervisor_last[0] == '\0');
+            CHECK(owed_app_start_intro(intro, false, false) == -1);
+            CHECK(renderer.stops == stops && supervisor_last[0] == '\0');
+            CHECK(g_app.shell_verify_left == verify_left && g_app.shell_stop_at_ms == stop_at);
+            renderer.late_ready = true;
+            poll_late_renderer();
+            CHECK(g_app.renderer_warm_until_ms == 0);
+            g_app.renderer_warm_until_ms = monotonic_ms() - 1;
+            hypr.locked = true;
+            process_shell_handoff();
+            hypr.locked = false;
+            CHECK(renderer.stops == stops && g_app.renderer_warm_until_ms == 0);
+            CHECK(g_app.shell_verify_left == verify_left && g_app.shell_stop_at_ms == stop_at);
+
+            /* Next verification succeeds: renderer parks, and warm/prepare now
+             * succeed before idle sleep (-1). */
+            shell_verify_result = OWE_SHELL_VERIFY_OK;
+            g_app.shell_stop_at_ms = monotonic_ms() - 1;
+            process_shell_handoff();
+            CHECK(shell_verify_calls == 2 && g_app.shell_verify_left == 0 && !g_app.shell_fallback);
+            CHECK(strstr(supervisor_last, "\"cmd\":\"park\"") != NULL);
+            g_app.renderer_warm_until_ms = 0;
+            CHECK(owed_app_warm_renderer() == 0 && g_app.renderer_warm_until_ms > monotonic_ms());
+            CHECK(owed_app_prepare_intro(intro) == 0 && g_app.intro_prepared);
+            clear_prepared_intro();
+            unlink(intro);
+        }
+        g_app.renderer_warm_until_ms = 0;
+        renderer.down = true;
+        hypr.event_fd = 10;
+        power.fd = 11;
+        CHECK(daemon_poll_timeout_ms(monotonic_ms(), 0, false, false) == -1);
+
+        /* Exhausting bounded verification reverts to renderer fallback without parking. */
+        renderer.down = false;
+        g_app.engine = OWE_ENGINE_RENDERER;
+        g_app.shell_enabled = 0;
+        g_app.shell_fallback = true;
+        g_app.shell_retry_at_ms = 0;
+        owed_app_apply_policy();
+        CHECK(g_app.engine == OWE_ENGINE_SHELL && g_app.shell_verify_left == SHELL_HANDOFF_VERIFY_TRIES);
+        supervisor_last[0] = '\0';
+        shell_verify_result = OWE_SHELL_VERIFY_DISABLED;
+        for (int i = 0; i < SHELL_HANDOFF_VERIFY_TRIES; i++) {
+            g_app.shell_stop_at_ms = monotonic_ms() - 1;
+            process_shell_handoff();
+        }
+        CHECK(strstr(supervisor_last, "\"cmd\":\"park\"") == NULL);
+        CHECK(g_app.engine == OWE_ENGINE_RENDERER && g_app.shell_enabled == -1);
+        CHECK(g_app.shell_fallback && g_app.shell_verify_left == 0 && g_app.shell_retry_at_ms > monotonic_ms());
+
+        /* A video selected before verification completes can be cancelled
+         * or fail before its first frame. The shell still needs verification. */
+        g_app.shell_retry_at_ms = 0;
+        owed_app_apply_policy();
+        CHECK(g_app.shell_verify_left > 0);
+        int stops = renderer.stops;
+        set_source("/during-handoff.mp4", OWE_KIND_VIDEO);
+        CHECK(g_app.handoff_pending && g_app.shell_verify_left > 0);
+        set_source("/fallback-verify.png", OWE_KIND_STILL);
+        CHECK(renderer.stops == stops && !g_app.handoff_pending && g_app.shell_verify_left > 0);
+
+        strcpy(g_app.last_good_path, "/fallback-verify.png");
+        strcpy(g_app.last_good_kind, "still");
+        set_source("/broken-handoff.mp4", OWE_KIND_VIDEO);
+        strcpy(supervisor_reply, "{\"status\":\"ok\",\"ready\":false,\"error\":\"decode error\"}");
+        check_media_ready();
+        CHECK(renderer.stops == stops && !g_app.handoff_pending);
+        CHECK(g_app.engine == OWE_ENGINE_RENDERER && g_app.shell_enabled == -1);
+        CHECK(strcmp(g_app.loaded_path, "/fallback-verify.png") == 0);
+        strcpy(supervisor_reply, "{\"status\":\"ok\"}");
+
+        set_source("/fallback-verify.png", OWE_KIND_STILL);
+        CHECK(g_app.shell_verify_left > 0);
+        renderer.fail_load = true;
+        set_source("/rejected-handoff.mp4", OWE_KIND_VIDEO);
+        owed_app_apply_policy();
+        renderer.fail_load = false;
+        CHECK(renderer.stops == stops && !g_app.handoff_pending);
+        CHECK(g_app.engine == OWE_ENGINE_RENDERER && g_app.shell_enabled == -1);
+
+        set_source("/fallback-verify.png", OWE_KIND_STILL);
+        CHECK(g_app.shell_verify_left > 0);
+        set_source("/ready-handoff.mp4", OWE_KIND_VIDEO);
+        strcpy(supervisor_reply, "{\"status\":\"ok\",\"ready\":true,\"path\":\"/ready-handoff.mp4\",\"kind\":\"video\"}");
+        check_media_ready();
+        CHECK(renderer.stops == stops && !g_app.handoff_pending && g_app.shell_verify_left == 0);
+        CHECK(g_app.engine == OWE_ENGINE_RENDERER && g_app.shell_enabled == 0);
+        strcpy(supervisor_reply, "{\"status\":\"ok\"}");
+        strcpy(g_app.source_path, "/fallback-verify.png");
+        strcpy(g_app.source_kind, "still");
+
+        /* Ordinary non-fallback handoff via setSuspended skips verification. */
+        shell_plugin_used_enable = false;
+        g_app.shell_fallback = false;
+        g_app.engine = OWE_ENGINE_RENDERER;
+        g_app.shell_enabled = 0;
+        g_app.shell_retry_at_ms = 0;
+        shell_verify_calls = 0;
+        owed_app_apply_policy();
+        CHECK(g_app.engine == OWE_ENGINE_SHELL && g_app.shell_verify_left == 0);
+        supervisor_last[0] = '\0';
+        g_app.shell_stop_at_ms = monotonic_ms() - 1;
+        process_shell_handoff();
+        CHECK(shell_verify_calls == 0 && strstr(supervisor_last, "\"cmd\":\"park\"") != NULL);
+        shell_verify_result = OWE_SHELL_VERIFY_OK;
     }
 
     owed_policy_free(g_app.policy);
