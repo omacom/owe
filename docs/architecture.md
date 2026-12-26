@@ -188,8 +188,10 @@ timeouts and parses JSON with vendored `yyjson`. It never spawns
 changes are caught even when Hyprland emits no event.
 
 It uses `sd-bus` for UPower `OnBattery`, logind lock, and
-`PrepareForSleep`. Poster extraction and GIF transcodes run on a worker
-thread and report completion through an eventfd.
+`PrepareForSleep`. It reads them again when UPower or logind takes its bus
+name, so a bus-activated UPower that answers after the daemon starts, or one
+that restarts, is not missed. Poster extraction and GIF transcodes run on a
+worker thread and report completion through an eventfd.
 Cancellation terminates FFmpeg and joins the worker before it frees job memory.
 Only the worker reaps its FFmpeg child.
 Conversions use temporary files and publish complete results with an atomic rename.
