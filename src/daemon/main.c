@@ -1813,6 +1813,9 @@ int main(int argc, char **argv) {
         OWE_WARN("no current background symlink yet");
     }
 
+    /* Startup calls can queue bus signals that poll() will not wake for. */
+    owed_power_poll(g_app.power);
+
     OWE_INFO("ready, socket=%s", socket_path);
 
     while (g_app.running) {
