@@ -1,4 +1,5 @@
 #include "power.h"
+#include <errno.h>
 #include <stdint.h>
 #include <time.h>
 #include <stdio.h>
@@ -82,9 +83,34 @@ static bool get_property(struct owed_power *p, const char *service, const char *
     return true;
 }
 
+static int battery_reply(sd_bus_message *m, void *userdata, sd_bus_error *error) {
+    struct owed_power *p = userdata;
+    int value;
+    (void)error;
+    if (sd_bus_message_read(m, "v", "b", &value) > 0 && p->on_battery != (bool)value) {
+        p->on_battery = value;
+        owed_app_on_policy_changed();
+    }
+    return 0;
+}
+
 static bool refresh_battery(struct owed_power *p) {
-    return get_property(p, "org.freedesktop.UPower", "/org/freedesktop/UPower",
-                        "org.freedesktop.UPower", "OnBattery", &p->on_battery);
+    int value;
+    int rc = sd_bus_get_property_trivial(p->system, "org.freedesktop.UPower", "/org/freedesktop/UPower",
+                                         "org.freedesktop.UPower", "OnBattery", NULL, 'b', &value);
+    if (rc == -ETIMEDOUT) {
+        /* A slow UPower sends no signal once it is ready, so ask again without
+         * blocking and take the answer whenever it comes. */
+        sd_bus_message *m = NULL;
+        if (sd_bus_message_new_method_call(p->system, &m, "org.freedesktop.UPower", "/org/freedesktop/UPower",
+                                           "org.freedesktop.DBus.Properties", "Get") >= 0 &&
+            sd_bus_message_append(m, "ss", "org.freedesktop.UPower", "OnBattery") >= 0)
+            sd_bus_call_async(p->system, NULL, m, battery_reply, p, UINT64_MAX);
+        sd_bus_message_unref(m);
+    }
+    if (rc < 0 || p->on_battery == (bool)value) return false;
+    p->on_battery = value;
+    return true;
 }
 
 static bool refresh_logind(struct owed_power *p) {

@@ -5,7 +5,9 @@
 
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #x); exit(1); } } while (0)
 
-static int attempts, closes, reads, changes;
+static int attempts, closes, reads, changes, property_result;
+static sd_bus_message_handler_t late_reply;
+static sd_bus_message *late_call;
 int sd_bus_open_system(sd_bus **bus) { *bus = NULL; attempts++; return -ECONNREFUSED; }
 int sd_bus_process(sd_bus *bus, sd_bus_message **message) {
     (void)bus; (void)message; return -ECONNRESET;
@@ -20,8 +22,33 @@ int sd_bus_get_property_trivial(sd_bus *bus, const char *destination, const char
     CHECK(!strcmp(destination, "org.freedesktop.UPower") && !strcmp(interface, destination));
     CHECK(!strcmp(path, "/org/freedesktop/UPower") && !strcmp(member, "OnBattery") && type == 'b');
     reads++;
-    *(int *)ret = true;
+    if (property_result >= 0) *(int *)ret = true;
+    return property_result;
+}
+
+int sd_bus_call_async(sd_bus *bus, sd_bus_slot **slot, sd_bus_message *m,
+                      sd_bus_message_handler_t callback, void *userdata, uint64_t usec) {
+    (void)bus; (void)slot; (void)userdata;
+    CHECK(usec == UINT64_MAX && !late_call);
+    late_call = sd_bus_message_ref(m);
+    late_reply = callback;
     return 0;
+}
+
+static void check_late_battery_reply(sd_bus *bus) {
+    struct owed_power power = {.system = bus};
+    sd_bus_message *reply = NULL;
+    int before = changes;
+    property_result = -ETIMEDOUT;
+    CHECK(!refresh_battery(&power) && !owed_power_on_battery(&power) && late_call);
+    CHECK(sd_bus_message_seal(late_call, 2, 0) >= 0);
+    CHECK(sd_bus_message_new_method_return(late_call, &reply) >= 0);
+    CHECK(sd_bus_message_append(reply, "v", "b", 1) >= 0);
+    CHECK(sd_bus_message_seal(reply, 3, 0) >= 0 && sd_bus_message_rewind(reply, true) >= 0);
+    CHECK(late_reply(reply, &power, NULL) == 0);
+    CHECK(owed_power_on_battery(&power) && changes == before + 1);
+    sd_bus_message_unref(reply);
+    sd_bus_message_unref(late_call);
 }
 
 static void check_battery_owner_change(void) {
@@ -41,6 +68,7 @@ static void check_battery_owner_change(void) {
     CHECK(owner_changed(message, &power, NULL) == 0);
     CHECK(reads == 1 && changes == 1 && owed_power_on_battery(&power));
     sd_bus_message_unref(message);
+    check_late_battery_reply(bus);
     sd_bus_close(bus);
     sd_bus_unref(bus);
     close(pair[1]);
