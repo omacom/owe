@@ -1483,6 +1483,58 @@ int main(void) {
         owed_app_on_background_changed("/other-still.png");
         CHECK(!owed_app_intro_active() && !*g_app.intro_loop_path && !*g_app.loop_path);
         CHECK(g_app.engine == OWE_ENGINE_SHELL);
+
+        /* Case 8: After a chained intro-to-loop handoff (including across a
+         * staged theme rename), theme-set refresh keeps the playing loop until
+         * the still or loop file on disk actually changes (#84). */
+        {
+            char dir[] = "/tmp/owe-chain-current-XXXXXX";
+            char mk[512], still[256], intro[256], loop[256], loop_new[300], staged_intro[256];
+            CHECK(mkdtemp(dir));
+            snprintf(mk, sizeof(mk),
+                     "mkdir -p %s/next/intros %s/next/loops && "
+                     "echo s >%s/next/a.png && echo i >%s/next/intros/a.mp4 && echo l >%s/next/loops/a.mp4",
+                     dir, dir, dir, dir, dir);
+            CHECK(system(mk) == 0);
+            g_app.engine = OWE_ENGINE_SHELL;
+            g_app.shell_enabled = 1;
+            renderer.down = false;
+            strcpy(supervisor_reply, "{\"status\":\"ok\"}");
+            snprintf(staged_intro, sizeof(staged_intro), "%s/next/intros/a.mp4", dir);
+            CHECK(owed_app_prepare_intro(staged_intro) == 0);
+
+            snprintf(mk, sizeof(mk), "mv %s/next %s/theme", dir, dir);
+            CHECK(system(mk) == 0);
+            snprintf(still, sizeof(still), "%s/theme/a.png", dir);
+            snprintf(intro, sizeof(intro), "%s/theme/intros/a.mp4", dir);
+            snprintf(loop, sizeof(loop), "%s/theme/loops/a.mp4", dir);
+
+            owed_app_on_background_changed(still);
+            CHECK(strcmp(g_app.loop_path, loop) == 0);
+            CHECK(owed_app_start_intro(intro, false, false) == 0);
+            snprintf(supervisor_reply, sizeof(supervisor_reply),
+                     "{\"status\":\"ok\",\"ready\":true,\"error\":\"\",\"eof\":false,\"intro\":true,"
+                     "\"path\":\"%s\",\"kind\":\"video\",\"presented\":1}", intro);
+            owed_app_poll_intro();
+            snprintf(supervisor_reply, sizeof(supervisor_reply),
+                     "{\"status\":\"ok\",\"ready\":true,\"error\":\"\",\"eof\":false,\"intro\":false,"
+                     "\"path\":\"%s\",\"kind\":\"video\",\"presented\":72}", loop);
+            owed_app_poll_intro();
+            CHECK(!owed_app_intro_active() && g_app.media_ready && g_app.engine == OWE_ENGINE_RENDERER);
+            CHECK(owed_app_background_is_current(still));
+
+            /* Replacing the loop file invalidates background_is_current. */
+            snprintf(loop_new, sizeof(loop_new), "%s.new", loop);
+            FILE *lf = fopen(loop_new, "wb");
+            CHECK(lf != NULL);
+            fputs("new\n", lf);
+            CHECK(fclose(lf) == 0);
+            CHECK(rename(loop_new, loop) == 0);
+            CHECK(!owed_app_background_is_current(still));
+
+            snprintf(mk, sizeof(mk), "rm -r %s", dir);
+            CHECK(system(mk) == 0);
+        }
     }
 
     owed_policy_free(g_app.policy);

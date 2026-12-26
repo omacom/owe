@@ -132,6 +132,7 @@ typedef struct owed_app {
     char intro_path[4096];
     /* The theme loop eligible to follow the active intro, or empty. */
     char intro_loop_path[4096];
+    owed_file_id_t intro_loop_id;
     bool intro_shown; /* the intro's first frame reached the screen */
     bool intro_renderer_lost; /* the renderer restarted under the intro, which it no longer has */
     /* Requests answered once the intro's first frame is on screen, or the intro

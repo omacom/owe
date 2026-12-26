@@ -772,6 +772,12 @@ int main(void) {
                owe_mpv_ready(app.mpv) && !owe_mpv_eof(app.mpv) &&
                owe_mpv_time_pos(app.mpv) >= 0.0 && owe_mpv_time_pos(app.mpv) < 0.6,
                "chained handoff updates renderer state and folds loop position into one copy");
+        {
+            char *option = mpv_get_property_string(app.mpv->handle, "title");
+            verify(option && strcmp(option, "owe") == 0 && !strstr(option, "${"),
+                   "a chained intro-to-loop EDL keeps mpv's constant window title");
+            mpv_free(option);
+        }
 
         /* Seek to the last copy of playlist item 0 and verify it advances to
          * playlist item 1 (the pure-loop EDL) without replaying the intro, then

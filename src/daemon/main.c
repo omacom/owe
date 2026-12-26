@@ -81,6 +81,8 @@ static bool battery_poster_active(void) {
 
 static void set_source(const char *path, owe_media_kind_t kind);
 static void on_renderer_replaced(void);
+static owed_file_id_t file_id_from_stat(const struct stat *st);
+static owed_file_id_t file_id(const char *path);
 #define SHELL_START_RETRY_MS 1000
 #define SHELL_RESYNC_RETRY_MS 5000
 /* How long an intro held on its first frame waits to be asked to play. */
@@ -654,6 +656,7 @@ static void intro_finish(const char *error) {
     app->intro_phase_deadline_ms = 0;
     app->intro_path[0] = '\0';
     app->intro_loop_path[0] = '\0';
+    app->intro_loop_id = (owed_file_id_t){0};
     snprintf(app->intro_result, sizeof(app->intro_result), "%s", error ? "error" : "ok");
     answer_intro_shown(false);
     if (error) {
@@ -679,11 +682,13 @@ static void intro_finish(const char *error) {
 static void intro_finish_to_loop(bool already_loaded) {
     owed_app_t *app = &g_app;
     char loop[4096];
+    owed_file_id_t loop_id;
     bool eligible;
     if (!app->intro_active) {
         return;
     }
     copy_path(loop, sizeof(loop), *app->intro_loop_path ? app->intro_loop_path : app->loop_path);
+    loop_id = app->intro_loop_id;
     eligible = theme_loop_eligible() && strcmp(loop, app->loop_path) == 0;
     clear_prepared_intro();
     app->intro_active = 0;
@@ -697,6 +702,7 @@ static void intro_finish_to_loop(bool already_loaded) {
     app->intro_phase_deadline_ms = 0;
     app->intro_path[0] = '\0';
     app->intro_loop_path[0] = '\0';
+    app->intro_loop_id = (owed_file_id_t){0};
     snprintf(app->intro_result, sizeof(app->intro_result), "ok");
     answer_intro_shown(false);
     OWE_INFO("intro finished");
@@ -714,6 +720,7 @@ static void intro_finish_to_loop(bool already_loaded) {
     app->renderer_retry_at_ms = 0;
     copy_path(app->source_path, sizeof(app->source_path), loop);
     snprintf(app->source_kind, sizeof(app->source_kind), "video");
+    app->source_id = already_loaded ? loop_id : file_id(loop);
     app->transition_from[0] = '\0';
     app->transition_release_pending = false;
     app->fail_path[0] = '\0';
@@ -727,6 +734,7 @@ static void intro_finish_to_loop(bool already_loaded) {
         snprintf(app->last_good_kind, sizeof(app->last_good_kind), "video");
         app->media_pending = false;
         app->media_ready = true;
+        app->media_waited_off = false;
         app->render_paused = 0;
         app->render_feeding = 0;
     } else {
@@ -970,6 +978,7 @@ int owed_app_start_intro(const char *path, bool from_still, bool hold) {
     if (*app->loop_still) {
         copy_path(app->source_path, sizeof(app->source_path), app->loop_still);
         snprintf(app->source_kind, sizeof(app->source_kind), "still");
+        app->source_id = app->link_id;
         app->loop_still[0] = '\0';
         /* A loop still loading behind the shell would time out mid-intro. */
         cancel_handoff("an intro takes over from the theme loop");
@@ -1046,6 +1055,25 @@ int owed_app_start_intro(const char *path, bool from_still, bool hold) {
         free(next);
         next = NULL;
     }
+    owed_file_id_t loop_id = {0};
+    if (*want_loop) {
+        if (prepared && app->intro_prepared_loop_stat.st_ino) {
+            struct stat st;
+            if (stat(want_loop, &st) == 0 &&
+                st.st_dev == app->intro_prepared_loop_stat.st_dev &&
+                st.st_ino == app->intro_prepared_loop_stat.st_ino &&
+                st.st_size == app->intro_prepared_loop_stat.st_size &&
+                st.st_mtim.tv_sec == app->intro_prepared_loop_stat.st_mtim.tv_sec &&
+                st.st_mtim.tv_nsec == app->intro_prepared_loop_stat.st_mtim.tv_nsec) {
+                /* A staged rename updates ctime without replacing the file. */
+                loop_id = file_id_from_stat(&st);
+            } else {
+                loop_id = file_id_from_stat(&app->intro_prepared_loop_stat);
+            }
+        } else {
+            loop_id = file_id(want_loop);
+        }
+    }
     if (!prepared) clear_prepared_intro();
     if (line) {
         rc = owed_supervisor_send(app->supervisor, line, reply, sizeof(reply));
@@ -1074,6 +1102,7 @@ int owed_app_start_intro(const char *path, bool from_still, bool hold) {
     }
     snprintf(app->intro_path, sizeof(app->intro_path), "%s", path);
     copy_path(app->intro_loop_path, sizeof(app->intro_loop_path), want_loop);
+    app->intro_loop_id = loop_id;
     snprintf(app->intro_result, sizeof(app->intro_result), "running");
     app->intro_deadline_ms = monotonic_ms() + 30000;
     app->intro_handoff_retry_at_ms = 0;
@@ -1876,15 +1905,18 @@ static void on_renderer_replaced(void) {
     owed_app_apply_policy();
 }
 
+static owed_file_id_t file_id_from_stat(const struct stat *st) {
+    return (owed_file_id_t){.dev = st->st_dev, .ino = st->st_ino, .size = st->st_size,
+                            .mtime = st->st_mtim, .ctime = st->st_ctim};
+}
+
 /* A file that is gone gets a zero id, which matches nothing. */
 static owed_file_id_t file_id(const char *path) {
     struct stat st;
-    owed_file_id_t id = {0};
     if (stat(path, &st) == 0) {
-        id = (owed_file_id_t){.dev = st.st_dev, .ino = st.st_ino, .size = st.st_size,
-                              .mtime = st.st_mtim, .ctime = st.st_ctim};
+        return file_id_from_stat(&st);
     }
-    return id;
+    return (owed_file_id_t){0};
 }
 
 static bool file_is(const char *path, const owed_file_id_t *id) {
