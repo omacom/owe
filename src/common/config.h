@@ -7,6 +7,7 @@ typedef struct owe_config {
     bool pause_occupied_workspace;
     bool battery_poster;
     char battery_mode[16];
+    char loops_mode[16];
     int gif_fps;
     int gif_crf;
     int transcode_max_width;
@@ -19,3 +20,5 @@ typedef struct owe_config {
 
 void owe_config_defaults(owe_config_t *cfg);
 int owe_config_load(owe_config_t *cfg, const char *path);
+int owe_config_load_default(owe_config_t *cfg);
+bool owe_loops_should_play(const owe_config_t *cfg, bool animations_off, bool on_battery);
