@@ -37,7 +37,7 @@ omarchy hook install theme-set /usr/share/owe/10-owe-sync
 
 The daemon also watches the background symlink directly.
 A still with a theme loop beside it, `loops/<stem>.mp4` next to `<stem>.<ext>`, plays the loop in its place while Hyprland's animations are on and the machine is on AC power; the symlink keeps naming the still, and turning animations off or unplugging goes back to it. Set `[loops] mode` to `"on"` to keep playing on battery or `"off"` to stay on the still.
-The hook requests a refresh after the theme changes.
+The hook requests a refresh after the theme changes. A video that already plays from unchanged files keeps playing.
 
 Or build from source, as below.
 
@@ -68,7 +68,7 @@ owe always-animate on
 owe set <path>            # Update the Omarchy background symlink
 owe next                  # Cycle to next theme background
 owe current               # Show current background name
-owe refresh               # Re-read the background symlink now
+owe refresh               # Force a background reload
 owe pause                 # Pause video manually
 owe resume                # Clear manual pause
 owe always-animate on|off # Force animation regardless of policy
@@ -122,7 +122,7 @@ Commands:
   battery, lock, and renderer liveness.
 - `{"cmd":"config"}` — effective config values.
 - `{"cmd":"set","path":"/abs/file"}` validates a local file and atomically updates the Omarchy background symlink.
-- `{"cmd":"refresh"}` — re-resolve the symlink and load now. While an intro plays, a refresh that names the intro's own still file leaves it playing.
+- `{"cmd":"refresh"}` — re-resolve the symlink and reload when the background changed or playback needs recovery. Add `"force":true` to reload an unchanged background. Either form leaves an intro playing if the symlink still names the intro's own still.
 - `{"cmd":"pause"}` — set manual pause.
 - `{"cmd":"resume"}` — clear manual pause.
 - `{"cmd":"idle-pause"}` — set idle pause. It does not clear a manual pause.
