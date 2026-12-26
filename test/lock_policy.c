@@ -1059,14 +1059,45 @@ int main(void) {
         /* Connected IPC client bounds timeout for idle client expiry. */
         CHECK(daemon_poll_timeout_ms(now, 0, false, true) == 1000);
 
-        /* Theme loop delay wakes on AC, but stays asleep (-1) on battery. */
+        /* Theme loop delay follows [loops] mode: auto wakes on AC only,
+         * on wakes on battery too, and off stays asleep even on AC. */
         strcpy(g_app.loop_path, "/loop.mp4");
         g_app.loop_at_ms = now + 750;
         CHECK(daemon_poll_timeout_ms(now, 0, false, false) == 750);
         power.battery = true;
         CHECK(daemon_poll_timeout_ms(now, 0, false, false) == -1);
+        strcpy(g_app.config.loops_mode, "on");
+        CHECK(daemon_poll_timeout_ms(now, 0, false, false) == 750);
         power.battery = false;
+        strcpy(g_app.config.loops_mode, "off");
+        CHECK(daemon_poll_timeout_ms(now, 0, false, false) == -1);
+
+        /* process_theme_loop respects [loops] mode across battery and AC. */
+        g_app.loop_at_ms = now - 1;
+        strcpy(g_app.source_path, "/still.png");
+        strcpy(g_app.source_kind, "still");
+        g_app.loop_still[0] = '\0';
+        g_app.loop_failed[0] = '\0';
+        strcpy(g_app.config.loops_mode, "auto");
+        power.battery = true;
+        process_theme_loop();
+        CHECK(strcmp(g_app.source_path, "/still.png") == 0 && !*g_app.loop_still);
+        strcpy(g_app.config.loops_mode, "on");
+        process_theme_loop();
+        CHECK(strcmp(g_app.source_path, "/loop.mp4") == 0 &&
+              strcmp(g_app.loop_still, "/still.png") == 0 &&
+              !owed_policy_should_pause(g_app.policy) &&
+              !owed_policy_should_poster(g_app.policy));
+        power.battery = false;
+        strcpy(g_app.config.loops_mode, "off");
+        process_theme_loop();
+        CHECK(strcmp(g_app.source_path, "/still.png") == 0 && !*g_app.loop_still);
+        strcpy(g_app.config.loops_mode, "auto");
         g_app.loop_path[0] = '\0';
+        g_app.engine = OWE_ENGINE_SHELL;
+        g_app.handoff_pending = false;
+        g_app.shell_stop_at_ms = 0;
+        renderer.down = true;
 
         /* One-shot shell stop and warm deadlines wake at the exact deadline. */
         g_app.shell_stop_at_ms = now + 1200;

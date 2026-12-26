@@ -50,10 +50,13 @@ static void resolve_sock_dir(struct owed_hypr *h) {
         return;
     }
     if (sig && *sig) {
+        char candidate[PATH_MAX];
         char sock[PATH_MAX + 32];
-        snprintf(h->sock_dir, sizeof(h->sock_dir), "%s/hypr/%s", runtime, sig);
-        snprintf(sock, sizeof(sock), "%s/.socket2.sock", h->sock_dir);
-        if (access(sock, F_OK) == 0) {
+        if (snprintf(candidate, sizeof(candidate), "%s/hypr/%s", runtime, sig) <
+                (int)sizeof(candidate) &&
+            snprintf(sock, sizeof(sock), "%s/.socket2.sock", candidate) < (int)sizeof(sock) &&
+            access(sock, F_OK) == 0) {
+            snprintf(h->sock_dir, sizeof(h->sock_dir), "%s", candidate);
             return;
         }
     }
