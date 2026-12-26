@@ -246,6 +246,27 @@ static void verify(bool condition, const char *description) {
     if (!condition) failures++;
 }
 
+static void verify_mixed_snapshot(int expected_w, int expected_h, const char *description) {
+    char path[256], line[1024], magic[3];
+    int w, h, max;
+    int saved_w = outputs[1].buffer_w, saved_h = outputs[1].buffer_h;
+    snprintf(path, sizeof(path), "%s/mixed.ppm", root);
+    snprintf(line, sizeof(line), "{\"cmd\":\"snapshot\",\"path\":\"%s\"}", path);
+
+    /* Pair a portrait output with the landscape one to get square bounds. */
+    outputs[1].buffer_w = 72;
+    outputs[1].buffer_h = 128;
+    command(line);
+    outputs[1].buffer_w = saved_w;
+    outputs[1].buffer_h = saved_h;
+
+    FILE *file = fopen(path, "rb");
+    CHECK(file && fscanf(file, "%2s %d %d %d", magic, &w, &h, &max) == 4);
+    fclose(file);
+    verify(strcmp(magic, "P6") == 0 && w == expected_w && h == expected_h && max == 255, description);
+    unlink(path);
+}
+
 static void make_media(void) {
     char path[256], log[2048];
     snprintf(path, sizeof(path), "%s/red.png", root);
@@ -673,6 +694,8 @@ int main(void) {
         verify(owe_mpv_snapshot(app.mpv, snapshot, 128, 72) != 0,
                "a snapshot never overwrites an existing file");
         unlink(snapshot);
+
+        verify_mixed_snapshot(128, 72, "mixed-orientation outputs keep the video aspect ratio in outgoing snapshots");
     }
     await_eof();
     verify(owe_mpv_eof(app.mpv), "a prepared intro plays once rather than looping");
@@ -681,6 +704,32 @@ int main(void) {
     run_ms(100);
     verify(!owe_mpv_has_video(app.mpv) && !owe_still_has_image(app.still) && outputs[0].swaps == swaps,
            "parking unloads decoded media without presenting black");
+
+    /* A 90-degree rotated landscape clip (128x72 coded) must snapshot at its
+     * post-rotation portrait dimensions (72x128) on mixed-orientation outputs. */
+    {
+        char src[256], rotated[256], log[2048] = "";
+        snprintf(src, sizeof(src), "%s/blue.mp4", root);
+        snprintf(rotated, sizeof(rotated), "%s/rotated.mp4", root);
+        char *rot_cmd[] = {"ffmpeg", "-v", "error", "-y", "-display_rotation", "90",
+                           "-i", src, "-c", "copy", rotated, NULL};
+        char *rot_fallback[] = {"ffmpeg", "-v", "error", "-y", "-i", src,
+                                "-c", "copy", "-metadata:s:v:0", "rotate=90", rotated, NULL};
+        if (owe_spawn_capture("ffmpeg", rot_cmd, log, sizeof(log), 10000) != 0 &&
+            owe_spawn_capture("ffmpeg", rot_fallback, log, sizeof(log), 10000) != 0) {
+            unlink(rotated);
+            printf("SKIP: rotated video snapshot check (ffmpeg could not tag rotation: %s)\n", log);
+            fflush(stdout);
+        } else {
+            command("{\"cmd\":\"fade\",\"ms\":0}");
+            snprintf(line, sizeof(line), "{\"cmd\":\"load\",\"path\":\"%s\",\"kind\":\"video\"}", rotated);
+            command(line);
+            await_video();
+            verify_mixed_snapshot(72, 128, "a 90-degree rotated landscape video snapshots at portrait dimensions");
+            unlink(rotated);
+            command("{\"cmd\":\"park\"}");
+        }
+    }
 
     /* A fading still lets the compositor blend it. After the fade, the still
      * has no transparent pixel, so each output marks its surface opaque. */
