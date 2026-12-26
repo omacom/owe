@@ -345,6 +345,180 @@ static void test_jobs(void) {
     groups++;
 }
 
+static void test_video_downscale(void) {
+    int w = 0, h = 0;
+    /* Cover-crop geometry, even rounding, near-match skip, and 4K level cap. */
+    CHECK(owed_transcode_video_target_size(3840, 2560, 1920, 1080, &w, &h));
+    CHECK(w == 1920 && h == 1280);
+    CHECK(owed_transcode_video_target_size(3840, 2560, 2560, 1600, &w, &h));
+    CHECK(w == 2560 && h == 1708);
+    CHECK(owed_transcode_video_target_size(3840, 2160, 1920, 1080, &w, &h));
+    CHECK(w == 1920 && h == 1080);
+    CHECK(owed_transcode_video_target_size(3840, 2160, 2560, 1600, &w, &h));
+    CHECK(w == 2844 && h == 1600);
+    CHECK(owed_transcode_video_target_size(3841, 2561, 1920, 1080, &w, &h));
+    CHECK(w == 1920 && h == 1280 && (w % 2) == 0 && (h % 2) == 0);
+    CHECK(!owed_transcode_video_target_size(3840, 2560, 3840, 2160, &w, &h));
+    CHECK(!owed_transcode_video_target_size(1920, 1080, 1920, 1080, &w, &h));
+    CHECK(!owed_transcode_video_target_size(1536, 1024, 1920, 1080, &w, &h));
+    CHECK(!owed_transcode_video_target_size(1200, 2400, 1920, 1080, &w, &h));
+    CHECK(owed_transcode_video_target_size(2400, 4800, 1920, 1080, &w, &h));
+    CHECK(w == 1920 && h == 3840);
+    CHECK(owed_transcode_video_target_size(8000, 2000, 1920, 1080, &w, &h));
+    CHECK(w == 4096 && h == 1024);
+    CHECK(!owed_transcode_video_target_size(2000, 1125, 1920, 1080, &w, &h));
+    CHECK(!owed_transcode_video_target_size(0, 1080, 1920, 1080, &w, &h));
+    CHECK(!owed_transcode_video_target_size(3840, 2160, 0, 1080, &w, &h));
+
+    /* Cache path keying varies across cap dimensions and CRF. */
+    char input[PATH_MAX], p1[PATH_MAX], p2[PATH_MAX], p3[PATH_MAX], marker[PATH_MAX];
+    put("loop.mp4", "video-bytes");
+    path_for(input, sizeof(input), "loop.mp4");
+    CHECK(owed_transcode_video_path(input, 18, 1920, 1080, p1, sizeof(p1)) == 0);
+    CHECK(owed_transcode_video_path(input, 18, 2560, 1600, p2, sizeof(p2)) == 0);
+    CHECK(owed_transcode_video_path(input, 20, 1920, 1080, p3, sizeof(p3)) == 0);
+    CHECK(strcmp(p1, p2) != 0 && strcmp(p1, p3) != 0 && strcmp(p2, p3) != 0);
+    /* A theme switch copies the same clip again, which must find the same
+     * entry. Another clip of the same size at that path must not. */
+    struct timespec old[2] = {{.tv_sec = 1000}, {.tv_sec = 1000}};
+    put("copy.mp4", "video-bytes");
+    path_for(input, sizeof(input), "copy.mp4");
+    CHECK(utimensat(AT_FDCWD, input, old, 0) == 0);
+    CHECK(owed_transcode_video_path(input, 18, 1920, 1080, p2, sizeof(p2)) == 0);
+    CHECK(strcmp(p1, p2) == 0);
+    put("copy.mp4", "video-bytez");
+    CHECK(owed_transcode_video_path(input, 18, 1920, 1080, p2, sizeof(p2)) == 0);
+    CHECK(strcmp(p1, p2) != 0);
+    unlink(input);
+    CHECK(owed_transcode_video_path(input, 18, 1920, 1080, p2, sizeof(p2)) != 0);
+    /* Large clips sample start, middle, and end windows independently. */
+    {
+        char big1[PATH_MAX], big2[PATH_MAX], kp1[PATH_MAX], kp2[PATH_MAX];
+        size_t big_sz = 262144;
+        unsigned char *blob = calloc(1, big_sz);
+        CHECK(blob);
+        path_for(big1, sizeof(big1), "big1.mp4");
+        path_for(big2, sizeof(big2), "big2.mp4");
+        FILE *bf = fopen(big1, "wb");
+        CHECK(bf && fwrite(blob, 1, big_sz, bf) == big_sz && fclose(bf) == 0);
+        CHECK(owed_transcode_video_path(big1, 18, 1920, 1080, kp1, sizeof(kp1)) == 0);
+        size_t offsets[] = {0, big_sz / 2, big_sz - 1};
+        for (size_t oi = 0; oi < 3; oi++) {
+            blob[offsets[oi]] = 0x5a;
+            bf = fopen(big2, "wb");
+            CHECK(bf && fwrite(blob, 1, big_sz, bf) == big_sz && fclose(bf) == 0);
+            CHECK(owed_transcode_video_path(big2, 18, 1920, 1080, kp2, sizeof(kp2)) == 0);
+            CHECK(strcmp(kp1, kp2) != 0);
+            blob[offsets[oi]] = 0;
+        }
+        unlink(big1);
+        unlink(big2);
+        free(blob);
+    }
+    path_for(input, sizeof(input), "loop.mp4");
+
+    /* Fake ffprobe stub in bin/ to test async video cancellation and failures
+     * deterministically alongside fake-ffmpeg. */
+    char probe_bin[PATH_MAX];
+    path_for(probe_bin, sizeof(probe_bin), "bin/ffprobe");
+    put("bin/ffprobe",
+        "#!/bin/sh\n"
+        "if [ \"$OWE_TEST_FFPROBE_MODE\" = fail ]; then exit 1; fi\n"
+        "if [ \"$OWE_TEST_FFPROBE_MODE\" = small ]; then\n"
+        "  printf '{\"streams\":[{\"index\":0,\"codec_type\":\"video\",\"width\":1280,\"height\":720}],\"format\":{\"duration\":\"10.0\"}}\\n'\n"
+        "  exit 0\n"
+        "fi\n"
+        "if [ \"$OWE_TEST_FFPROBE_MODE\" = unknown_dur ]; then\n"
+        "  printf '{\"streams\":[{\"index\":0,\"codec_type\":\"video\",\"width\":3840,\"height\":2560}],\"format\":{}}\\n'\n"
+        "  exit 0\n"
+        "fi\n"
+        "if [ \"$OWE_TEST_FFPROBE_MODE\" = long_dur ]; then\n"
+        "  printf '{\"streams\":[{\"index\":0,\"codec_type\":\"video\",\"width\":3840,\"height\":2560}],\"format\":{\"duration\":\"600.0\"}}\\n'\n"
+        "  exit 0\n"
+        "fi\n"
+        "printf '{\"streams\":[{\"index\":0,\"codec_type\":\"video\",\"width\":3840,\"height\":2560}],\"format\":{\"duration\":\"14.0\"}}\\n'\n");
+    CHECK(chmod(probe_bin, 0755) == 0);
+
+    /* Cancel mid-transcode leaves no target and no .part- file. */
+    path_for(marker, sizeof(marker), "video-started");
+    CHECK(setenv("OWE_TEST_FFMPEG_STARTED", marker, 1) == 0);
+    CHECK(setenv("OWE_TEST_FFMPEG_MODE", "wait", 1) == 0);
+    CHECK(unsetenv("OWE_TEST_FFPROBE_MODE") == 0);
+    owed_async_job_t *job = owed_async_video(input, 18, 1920, 1080);
+    CHECK(job);
+    await_start(marker);
+    CHECK(!owed_transcode_file_ready(p1));
+    double start = seconds();
+    owed_async_job_free(job);
+    CHECK(seconds() - start < 2);
+    CHECK(!owed_transcode_file_ready(p1));
+    no_parts();
+
+    /* Failed ffmpeg returns !ok and leaves no corrupt cache file. */
+    unlink(marker);
+    CHECK(setenv("OWE_TEST_FFMPEG_MODE", "fail", 1) == 0);
+    job = owed_async_video(input, 18, 1920, 1080);
+    CHECK(job);
+    struct pollfd pfd = {.fd = owed_async_job_fd(job), .events = POLLIN};
+    CHECK(poll(&pfd, 1, 5000) == 1);
+    struct owed_async_result result;
+    CHECK(owed_async_job_finish(job, &result) == 0 && !result.ok);
+    owed_async_job_free(job);
+    CHECK(!owed_transcode_file_ready(p1));
+    no_parts();
+
+    /* Failed ffprobe returns !ok cleanly. */
+    CHECK(setenv("OWE_TEST_FFPROBE_MODE", "fail", 1) == 0);
+    job = owed_async_video(input, 18, 1920, 1080);
+    CHECK(job);
+    pfd = (struct pollfd){.fd = owed_async_job_fd(job), .events = POLLIN};
+    CHECK(poll(&pfd, 1, 5000) == 1);
+    CHECK(owed_async_job_finish(job, &result) == 0 && !result.ok);
+    owed_async_job_free(job);
+
+    /* Small source returns ok + passthrough without invoking ffmpeg. */
+    CHECK(setenv("OWE_TEST_FFPROBE_MODE", "small", 1) == 0);
+    CHECK(setenv("OWE_TEST_FFMPEG_MODE", "fail", 1) == 0);
+    job = owed_async_video(input, 18, 1920, 1080);
+    CHECK(job);
+    pfd = (struct pollfd){.fd = owed_async_job_fd(job), .events = POLLIN};
+    CHECK(poll(&pfd, 1, 5000) == 1);
+    CHECK(owed_async_job_finish(job, &result) == 0 && result.ok && result.passthrough);
+    CHECK(strcmp(result.out, input) == 0);
+    owed_async_job_free(job);
+
+    /* Unknown or over-limit duration skips transcoding and returns passthrough. */
+    const char *skip_modes[] = {"unknown_dur", "long_dur"};
+    for (size_t i = 0; i < 2; i++) {
+        CHECK(setenv("OWE_TEST_FFPROBE_MODE", skip_modes[i], 1) == 0);
+        CHECK(setenv("OWE_TEST_FFMPEG_MODE", "fail", 1) == 0);
+        job = owed_async_video(input, 18, 1920, 1080);
+        CHECK(job);
+        pfd = (struct pollfd){.fd = owed_async_job_fd(job), .events = POLLIN};
+        CHECK(poll(&pfd, 1, 5000) == 1);
+        CHECK(owed_async_job_finish(job, &result) == 0 && result.ok && result.passthrough);
+        CHECK(strcmp(result.out, input) == 0);
+        owed_async_job_free(job);
+    }
+
+    /* Successful transcode publishes atomically and leaves no .part- file. */
+    CHECK(unsetenv("OWE_TEST_FFPROBE_MODE") == 0);
+    CHECK(setenv("OWE_TEST_FFMPEG_MODE", "ok", 1) == 0);
+    job = owed_async_video(input, 18, 1920, 1080);
+    CHECK(job);
+    pfd = (struct pollfd){.fd = owed_async_job_fd(job), .events = POLLIN};
+    CHECK(poll(&pfd, 1, 5000) == 1);
+    CHECK(owed_async_job_finish(job, &result) == 0 && result.ok && !result.passthrough);
+    CHECK(strcmp(result.out, p1) == 0 && owed_transcode_file_ready(p1));
+    owed_async_job_free(job);
+    no_parts();
+
+    CHECK(unsetenv("OWE_TEST_FFMPEG_MODE") == 0);
+    CHECK(unsetenv("OWE_TEST_FFPROBE_MODE") == 0);
+    CHECK(unlink(probe_bin) == 0);
+    groups++;
+}
+
 static void test_spawn(void) {
     char out[64];
     char *argv[] = {"sh", "-c", "exec 1>&- 2>&-; sleep 0.2; exit 7", NULL};
@@ -427,6 +601,7 @@ int main(int argc, char **argv) {
     test_display_state();
     test_symlink();
     test_jobs();
+    test_video_downscale();
     test_abandoned_cache_files();
     test_spawn();
     test_config_errors();

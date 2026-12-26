@@ -125,6 +125,113 @@ static int64_t media_deadline(const char *kind) {
            (strcmp(kind, "still") == 0 ? OWE_STILL_TIMEOUT_MS : MEDIA_READY_TIMEOUT_MS);
 }
 
+static void cancel_job(void) {
+    owed_app_t *app = &g_app;
+    if (app->job) {
+        owed_async_job_free(app->job);
+        app->job = NULL;
+        app->job_kind = OWE_JOB_NONE;
+        app->job_cap_w = 0;
+        app->job_cap_h = 0;
+        app->job_crf = 0;
+    }
+}
+
+static void clear_video_checked(void) {
+    g_app.video_checked_path[0] = '\0';
+    g_app.video_checked_w = 0;
+    g_app.video_checked_h = 0;
+}
+
+static void mark_video_checked(const char *path, int cap_w, int cap_h) {
+    copy_path(g_app.video_checked_path, sizeof(g_app.video_checked_path), path);
+    g_app.video_checked_w = cap_w;
+    g_app.video_checked_h = cap_h;
+}
+
+static bool is_video_checked(const char *path, int cap_w, int cap_h) {
+    return g_app.video_checked_w == cap_w && g_app.video_checked_h == cap_h &&
+           strcmp(g_app.video_checked_path, path) == 0;
+}
+
+static bool has_hypr_output_size(void) {
+    int hw = 0;
+    int hh = 0;
+    if (g_app.hypr) {
+        owed_hypr_max_output_size(g_app.hypr, &hw, &hh);
+    }
+    return hw > 0 && hh > 0;
+}
+
+static bool record_render_output_size(yyjson_val *root) {
+    owed_app_t *app = &g_app;
+    int mw = (int)yyjson_get_int(yyjson_obj_get(root, "max_width"));
+    int mh = (int)yyjson_get_int(yyjson_obj_get(root, "max_height"));
+    if (mw > 0 && mh > 0) {
+        bool changed = mw != app->render_max_w || mh != app->render_max_h;
+        app->render_max_w = mw;
+        app->render_max_h = mh;
+        return changed;
+    }
+    return false;
+}
+
+/* Query owe-render for its largest output dimensions. Returns true when a
+ * valid status reply was received; sets *changed if bounds updated. */
+static bool query_render_output_size(bool *changed) {
+    owed_app_t *app = &g_app;
+    char reply[OWE_IPC_MAX_LINE];
+    if (changed) *changed = false;
+    if (!owed_render_is_alive(app->supervisor) || owed_supervisor_starting(app->supervisor) ||
+        owed_supervisor_send(app->supervisor, "{\"cmd\":\"status\"}", reply, sizeof(reply)) != 0) {
+        return false;
+    }
+    yyjson_doc *doc = yyjson_read(reply, strlen(reply), 0);
+    if (!doc) {
+        return false;
+    }
+    yyjson_val *root = yyjson_doc_get_root(doc);
+    bool ok = yyjson_equals_str(yyjson_obj_get(root, "status"), "ok");
+    if (ok) {
+        bool updated = record_render_output_size(root);
+        if (changed) *changed = updated;
+    }
+    yyjson_doc_free(doc);
+    return ok;
+}
+
+/* Effective resolution cap for video downscaling: the largest active output,
+ * optionally narrowed by [transcode] video_max_width / video_max_height. */
+static void video_target_cap(int *cap_w, int *cap_h) {
+    owed_app_t *app = &g_app;
+    int out_w = 0;
+    int out_h = 0;
+    if (!app->config.video_downscale) {
+        *cap_w = 0;
+        *cap_h = 0;
+        return;
+    }
+    if (app->hypr) {
+        owed_hypr_max_output_size(app->hypr, &out_w, &out_h);
+    }
+    if (out_w <= 0 || out_h <= 0) {
+        out_w = app->render_max_w;
+        out_h = app->render_max_h;
+    }
+    int cfg_w = app->config.video_max_width;
+    int cfg_h = app->config.video_max_height;
+    if (out_w > 0 && out_h > 0) {
+        *cap_w = (cfg_w > 0 && cfg_w < out_w) ? cfg_w : out_w;
+        *cap_h = (cfg_h > 0 && cfg_h < out_h) ? cfg_h : out_h;
+    } else if (cfg_w > 0 && cfg_h > 0) {
+        *cap_w = cfg_w;
+        *cap_h = cfg_h;
+    } else {
+        *cap_w = 0;
+        *cap_h = 0;
+    }
+}
+
 static int load_if_needed(const char *path, const char *kind) {
     owed_app_t *app = &g_app;
     if (!path || !*path || !kind || !*kind) {
@@ -406,6 +513,7 @@ static int activate_renderer(void) {
     }
     app->engine = OWE_ENGINE_RENDERER;
     app->shell_stop_at_ms = 0;
+    app->renderer_warm_until_ms = 0;
     app->shell_enabled = 0;
     app->shell_resync = false;
     return 0;
@@ -419,9 +527,9 @@ static int activate_renderer(void) {
  * shell cannot be suspended either. The renderer draws the same image, so a
  * suspend that runs late reveals that still, not an empty background. The
  * shell keeps its state, and a video suspends it before it plays. */
-static int switch_to_renderer(bool still) {
+static int switch_to_renderer(bool still, bool ensured) {
     owed_app_t *app = &g_app;
-    if (ensure_renderer() != 0) {
+    if (!ensured && ensure_renderer() != 0) {
         return -1;
     }
     if (activate_renderer() == 0) {
@@ -433,6 +541,7 @@ static int switch_to_renderer(bool still) {
     OWE_WARN("shell suspend failed, the renderer draws the still anyway");
     app->engine = OWE_ENGINE_RENDERER;
     app->shell_stop_at_ms = 0;
+    app->renderer_warm_until_ms = 0;
     app->renderer_retry_at_ms = 0;
     return 0;
 }
@@ -450,6 +559,7 @@ static void cancel_handoff(const char *reason) {
     if (owed_render_is_alive(app->supervisor)) {
         owed_supervisor_stop(app->supervisor);
     }
+    app->renderer_warm_until_ms = 0;
     OWE_INFO("renderer handoff cancelled (%s), the shell keeps the still", reason);
 }
 
@@ -815,6 +925,8 @@ int owed_app_start_intro(const char *path, bool from_still, bool hold) {
     /* An intro plays from the still its theme loop stands in for; the loop
      * resumes once the intro ends. */
     if (*app->loop_still) {
+        cancel_job();
+        clear_video_checked();
         copy_path(app->source_path, sizeof(app->source_path), app->loop_still);
         snprintf(app->source_kind, sizeof(app->source_kind), "still");
         app->loop_still[0] = '\0';
@@ -1258,10 +1370,16 @@ static void check_media_ready(void) {
         media_failed();
         return;
     }
+    bool size_changed = record_render_output_size(yyjson_doc_get_root(doc));
     if (ready) {
         bool matches = render_status_matches(doc, app);
         yyjson_doc_free(doc);
-        if (!matches) return;
+        if (!matches) {
+            if (size_changed && !has_hypr_output_size() && !app->intro_active) {
+                owed_app_apply_policy();
+            }
+            return;
+        }
         if (app->handoff_pending) {
             /* The first frame is drawn, so releasing the shell's still
              * reveals the new media rather than an empty background. */
@@ -1283,8 +1401,35 @@ static void check_media_ready(void) {
         copy_path(app->last_good_path, sizeof(app->last_good_path), app->loaded_path);
         copy_path(app->last_good_kind, sizeof(app->last_good_kind), app->loaded_kind);
         OWE_INFO("media ready: %s", app->loaded_path);
+        if (size_changed && !has_hypr_output_size() && !app->intro_active) {
+            owed_app_apply_policy();
+        }
     } else {
         yyjson_doc_free(doc);
+        if (size_changed && !has_hypr_output_size() && !app->intro_active) {
+            owed_app_apply_policy();
+        }
+    }
+}
+
+/* Outside Hyprland, monitor dimensions come from owe-render status. Refresh
+ * them periodically during steady playback so hotplugging a larger display
+ * re-evaluates the original video instead of staying on a smaller cache entry. */
+static void refresh_render_output_size(void) {
+    owed_app_t *app = &g_app;
+    bool changed = false;
+    if ((app->engine != OWE_ENGINE_RENDERER &&
+         !(app->job && app->job_kind == OWE_JOB_VIDEO)) ||
+        app->intro_active || app->media_pending ||
+        !owed_render_is_alive(app->supervisor) ||
+        owed_supervisor_starting(app->supervisor)) {
+        return;
+    }
+    if (has_hypr_output_size()) {
+        return;
+    }
+    if (query_render_output_size(&changed) && changed) {
+        owed_app_apply_policy();
     }
 }
 
@@ -1464,35 +1609,24 @@ void owed_app_apply_policy(void) {
             return;
         }
     }
-    if (app->engine == OWE_ENGINE_SHELL && app->shell_enabled == 1) {
-        /* Keep the shell's still on screen while the renderer loads behind
-         * it; check_media_ready lets the shell go after the first frame. A
-         * source that failed has nothing to load: a renderer kept or started
-         * for it would never become ready, and the pending handoff would hold
-         * the main loop on its 5 ms poll. */
-        if (source_failed()) {
-            cancel_handoff("the new background failed");
-            return;
+    if (app->job && app->job_kind == OWE_JOB_VIDEO) {
+        int cap_w = 0, cap_h = 0;
+        video_target_cap(&cap_w, &cap_h);
+        if (battery_poster_active() || cap_w != app->job_cap_w || cap_h != app->job_cap_h ||
+            app->config.video_crf != app->job_crf) {
+            cancel_job();
         }
-        if (!app->handoff_pending) {
-            if (ensure_renderer() != 0) {
-                return;
-            }
-            app->handoff_pending = true;
-            /* The delayed park only covers the shell taking the still over.
-             * This renderer is now loading the video that replaces it. */
-            app->shell_stop_at_ms = 0;
-            OWE_INFO("renderer loading behind the shell's still");
-        }
-    } else if (app->engine != OWE_ENGINE_RENDERER || (!shell_engine && app->shell_enabled != 0)) {
-        if (switch_to_renderer(shell_engine) != 0) {
-            return;
-        }
-        OWE_INFO("engine: renderer");
     }
     if (app->job) {
-        if (strcmp(app->loaded_kind, "video") == 0 && owed_policy_should_pause(app->policy))
+        if (strcmp(app->loaded_kind, "video") == 0)
             apply_playback_state();
+        return;
+    }
+    if (app->engine == OWE_ENGINE_SHELL && app->shell_enabled == 1 && source_failed()) {
+        /* A source that failed has nothing to load: a renderer kept or started
+         * for it would never become ready, and the pending handoff would hold
+         * the main loop on its 5 ms poll. */
+        cancel_handoff("the new background failed");
         return;
     }
     if (strcmp(app->fail_path, app->source_path) == 0) {
@@ -1502,6 +1636,91 @@ void owed_app_apply_policy(void) {
         return;
     }
     copy_path(video, sizeof(video), app->source_path);
+    bool renderer_ensured = false;
+
+    /* Downscale oversized video sources once into the transcode cache before
+     * loading them into the renderer so low-VRAM GPUs never allocate a 4K
+     * decode pool for smaller outputs. Outside Hyprland, query owe-render's
+     * output dimensions before the first load so default output-following caps
+     * take effect on startup too. On monitor hotplug while a video is already
+     * playing, the current copy stays on screen and swaps when the worker finishes. */
+    if (strcmp(app->source_kind, "video") == 0 && !battery_poster_active()) {
+        int cap_w = 0, cap_h = 0;
+        if (app->config.video_downscale && !has_hypr_output_size() && !app->render_size_probed) {
+            if (owed_supervisor_starting(app->supervisor)) {
+                return;
+            }
+            if (!owed_render_is_alive(app->supervisor)) {
+                if (ensure_renderer() != 0) {
+                    return;
+                }
+                renderer_ensured = true;
+                if (app->engine == OWE_ENGINE_SHELL && !app->handoff_pending &&
+                    !app->renderer_warm_until_ms) {
+                    app->shell_stop_at_ms = 0;
+                    app->renderer_warm_until_ms = monotonic_ms() + RENDERER_WARM_MS;
+                }
+            }
+            if (query_render_output_size(NULL)) {
+                app->render_size_probed = true;
+            } else if (!owed_render_is_alive(app->supervisor)) {
+                return;
+            }
+        }
+        video_target_cap(&cap_w, &cap_h);
+        if (cap_w > 0 && cap_h > 0) {
+            bool keyed = owed_transcode_video_path(app->source_path, app->config.video_crf, cap_w, cap_h,
+                                                   cache, sizeof(cache)) == 0;
+            if (!keyed && strcmp(app->loaded_kind, "video") == 0 && access(app->source_path, F_OK) != 0) {
+                /* A theme switch removes the old theme's files before it moves
+                 * the link. Keep the video on screen until the link names the
+                 * next background. */
+                apply_playback_state();
+                return;
+            }
+            if (keyed && owed_transcode_file_ready(cache)) {
+                snprintf(video, sizeof(video), "%s", cache);
+            } else if (!is_video_checked(app->source_path, cap_w, cap_h)) {
+                app->job = owed_async_video(app->source_path, app->config.video_crf, cap_w, cap_h);
+                if (app->job) {
+                    app->job_kind = OWE_JOB_VIDEO;
+                    app->job_cap_w = cap_w;
+                    app->job_cap_h = cap_h;
+                    app->job_crf = app->config.video_crf;
+                    app->job_generation++;
+                    OWE_INFO("video downscale check started for %s (%dx%d)",
+                             app->source_path, cap_w, cap_h);
+                    if (strcmp(app->loaded_kind, "video") == 0) {
+                        apply_playback_state();
+                    }
+                    return;
+                }
+                OWE_WARN("cannot start video downscale job for %s, using original",
+                         app->source_path);
+                mark_video_checked(app->source_path, cap_w, cap_h);
+            }
+        }
+    }
+
+    if (app->engine == OWE_ENGINE_SHELL && app->shell_enabled == 1) {
+        /* Keep the shell's still on screen while the renderer loads behind
+         * it; check_media_ready lets the shell go after the first frame. */
+        if (!app->handoff_pending) {
+            if (!renderer_ensured && ensure_renderer() != 0) {
+                return;
+            }
+            app->handoff_pending = true;
+            /* The delayed park only covers the shell taking the still over.
+             * This renderer is now loading the video that replaces it. */
+            app->shell_stop_at_ms = 0;
+            OWE_INFO("renderer loading behind the shell's still");
+        }
+    } else if (app->engine != OWE_ENGINE_RENDERER || (!shell_engine && app->shell_enabled != 0)) {
+        if (switch_to_renderer(shell_engine, renderer_ensured) != 0) {
+            return;
+        }
+        OWE_INFO("engine: renderer");
+    }
 
     if (strcmp(app->source_kind, "gif") == 0) {
         if (owed_transcode_gif_path(app->source_path, app->config.gif_fps, app->config.gif_crf,
@@ -1514,7 +1733,6 @@ void owed_app_apply_policy(void) {
         if (owed_transcode_file_ready(cache)) {
             snprintf(video, sizeof(video), "%s", cache);
         } else {
-            app->job_is_poster = false;
             app->job = owed_async_gif(app->source_path, app->config.gif_fps, app->config.gif_crf,
                                       app->config.transcode_max_width,
                                       app->config.transcode_max_height);
@@ -1522,6 +1740,8 @@ void owed_app_apply_policy(void) {
                 OWE_ERROR("cannot start gif job: %s", app->source_path);
                 copy_path(app->fail_path, sizeof(app->fail_path), app->source_path);
             } else {
+                app->job_kind = OWE_JOB_GIF;
+                app->job_generation++;
                 OWE_INFO("gif transcode started for %s", app->source_path);
             }
             return;
@@ -1549,12 +1769,13 @@ void owed_app_apply_policy(void) {
             return;
         }
         if (strcmp(app->loaded_kind, "video") == 0) apply_playback_state();
-        app->job_is_poster = true;
         app->job = owed_async_poster(video);
         if (!app->job) {
             OWE_ERROR("cannot start poster job: %s", app->source_path);
             copy_path(app->poster_fail_path, sizeof(app->poster_fail_path), app->source_path);
         } else {
+            app->job_kind = OWE_JOB_POSTER;
+            app->job_generation++;
             OWE_INFO("poster extraction started for %s", app->source_path);
         }
         return;
@@ -1568,23 +1789,51 @@ void owed_app_on_job_done(void) {
     owed_app_t *app = &g_app;
     struct owed_async_result result;
     char input[PATH_MAX];
+    int kind;
+    int cap_w;
+    int cap_h;
 
     if (!app->job) {
         return;
     }
-    char *failed = app->job_is_poster ? app->poster_fail_path : app->fail_path;
+    kind = app->job_kind;
+    cap_w = app->job_cap_w;
+    cap_h = app->job_cap_h;
     snprintf(input, sizeof(input), "%s", owed_async_job_input(app->job));
-    if (owed_async_job_finish(app->job, &result) != 0) {
-        OWE_WARN("job for %s produced no result", input);
-        copy_path(failed, sizeof(app->fail_path), app->source_path);
-    } else if (!result.ok) {
-        OWE_ERROR("job failed for %s", input);
-        copy_path(failed, sizeof(app->fail_path), app->source_path);
+    if (kind == OWE_JOB_VIDEO) {
+        if (owed_async_job_finish(app->job, &result) != 0) {
+            OWE_WARN("video downscale produced no result for %s, using original", input);
+            mark_video_checked(input, cap_w, cap_h);
+        } else if (!result.ok) {
+            OWE_WARN("video downscale failed for %s, using original", input);
+            mark_video_checked(input, cap_w, cap_h);
+        } else if (result.passthrough) {
+            OWE_DEBUG("video %s needs no downscale for %dx%d", input, cap_w, cap_h);
+            mark_video_checked(input, cap_w, cap_h);
+        } else {
+            OWE_INFO("video downscale ready for %s -> %s", input, result.out);
+            if (!owed_transcode_file_ready(result.out)) {
+                mark_video_checked(input, cap_w, cap_h);
+            }
+        }
     } else {
-        OWE_INFO("job done for %s", input);
+        char *failed = kind == OWE_JOB_POSTER ? app->poster_fail_path : app->fail_path;
+        if (owed_async_job_finish(app->job, &result) != 0) {
+            OWE_WARN("job for %s produced no result", input);
+            copy_path(failed, sizeof(app->fail_path), app->source_path);
+        } else if (!result.ok) {
+            OWE_ERROR("job failed for %s", input);
+            copy_path(failed, sizeof(app->fail_path), app->source_path);
+        } else {
+            OWE_INFO("job done for %s", input);
+        }
     }
     owed_async_job_free(app->job);
     app->job = NULL;
+    app->job_kind = OWE_JOB_NONE;
+    app->job_cap_w = 0;
+    app->job_cap_h = 0;
+    app->job_crf = 0;
     owed_app_apply_policy();
 }
 
@@ -1605,6 +1854,7 @@ static void reset_after_restart(void) {
     g_app.poster_fail_path[0] = '\0';
     g_app.media_pending = false;
     g_app.media_ready = false;
+    g_app.render_size_probed = false;
     g_app.transition_from[0] = '\0';
     g_app.transition_release_pending = false;
     g_last_skip[0] = '\0';
@@ -1749,10 +1999,9 @@ void owed_app_on_background_changed(const char *resolved_path) {
  * theme loop playing in place of its still. */
 static void set_source(const char *path, owe_media_kind_t kind) {
     owed_app_t *app = &g_app;
-    if (app->job) {
-        owed_async_job_free(app->job);
-        app->job = NULL;
-    }
+    cancel_job();
+    clear_video_checked();
+    app->render_size_probed = false;
     /* The login intro was prepared for the still this replaces. The shell
      * still draws that still, so it takes it over before the new background
      * loads, as it would have at startup. A refresh has cleared source_path,
@@ -1791,6 +2040,12 @@ static void set_source(const char *path, owe_media_kind_t kind) {
 void owed_app_on_policy_changed(void) {
     owed_policy_recompute(g_app.policy);
     owed_app_apply_policy();
+}
+
+void owed_app_on_config_reloaded(void) {
+    clear_video_checked();
+    g_app.render_size_probed = false;
+    owed_app_on_policy_changed();
 }
 
 static void apply_manual_pause(void) {
@@ -2021,7 +2276,8 @@ int main(int argc, char **argv) {
         int n = 0;
         int rc;
         int have_job = g_app.job != NULL;
-        unsigned long job_generation = g_app.source_generation;
+        unsigned long polled_source_gen = g_app.source_generation;
+        unsigned long polled_job_gen = g_app.job_generation;
 
         pfds[n].fd = g_sigpipe[0];
         pfds[n].events = POLLIN;
@@ -2100,7 +2356,8 @@ int main(int argc, char **argv) {
                 owed_hypr_poll(g_app.hypr);
             } else if (pfds[i].fd == owed_ipc_fd(g_app.ipc)) {
                 owed_ipc_accept(g_app.ipc);
-            } else if (have_job && job_generation == g_app.source_generation &&
+            } else if (have_job && polled_source_gen == g_app.source_generation &&
+                       polled_job_gen == g_app.job_generation && g_app.job &&
                        pfds[i].fd == owed_async_job_fd(g_app.job)) {
                 owed_app_on_job_done();
             }
@@ -2127,6 +2384,7 @@ int main(int argc, char **argv) {
         if (need_periodic_tick()) {
             if (every_ms(&tick_ms, 2000)) {
                 owed_hypr_tick(g_app.hypr);
+                refresh_render_output_size();
                 if (g_app.engine == OWE_ENGINE_RENDERER && blocklist_active() != blocklisted) {
                     blocklisted = !blocklisted;
                     owed_policy_set_blocklisted(g_app.policy, blocklisted);
@@ -2151,10 +2409,7 @@ int main(int argc, char **argv) {
                 usleep((useconds_t)left * 1000);
         }
     }
-    if (g_app.job) {
-        owed_async_job_free(g_app.job);
-        g_app.job = NULL;
-    }
+    cancel_job();
     clear_prepared_intro();
     owed_ipc_free(g_app.ipc);
     owed_supervisor_free(g_app.supervisor);
