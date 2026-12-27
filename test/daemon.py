@@ -138,6 +138,15 @@ while True:
 """
 
 
+def read_commands(path):
+    # The renderer can be appending its next request as we read. Only the
+    # newline publishes a record; malformed complete records must still fail.
+    if not path.exists():
+        return []
+    with path.open("rb") as log:
+        return [json.loads(line) for line in log if line.endswith(b"\n")]
+
+
 def call(socket_path, command, **fields):
     with socket.socket(socket.AF_UNIX) as client:
         client.settimeout(10)
@@ -258,16 +267,14 @@ def main():
                         check(False, "renderer socket appeared")
                     time.sleep(0.05)
                 deadline = time.monotonic() + 10
-                loaded = False
+                initial = None
                 commands_path = root / "commands.jsonl"
                 while time.monotonic() < deadline:
-                    lines = commands_path.read_text().splitlines() if commands_path.exists() else []
-                    if any(json.loads(line).get("cmd") == "load" for line in lines):
-                        loaded = True
+                    initial = next((cmd for cmd in read_commands(commands_path) if cmd["cmd"] == "load"), None)
+                    if initial:
                         break
                     time.sleep(0.05)
-                check(loaded, "daemon loaded the initial video")
-                initial = next(command for command in map(json.loads, lines) if command["cmd"] == "load")
+                check(initial, "daemon loaded the initial video")
                 check("panorama" not in initial, "ordinary videos ignore matching sidecars", json.dumps(initial))
                 disable = False
                 deadline = time.monotonic() + 8
@@ -281,7 +288,7 @@ def main():
                 check("setSuspended true timeout=4s" in text,
                       "the shell gets longer than omarchy-shell's default to answer", text)
                 before_restart = suspended_calls()
-                commands_before_restart = commands_path.read_text().splitlines()
+                commands_before_restart = len(read_commands(commands_path))
                 events.sendall(b"openlayer>>unrelated\nopenlayer>>omarchy-background-extra\n")
                 time.sleep(0.1)
                 check(suspended_calls() == before_restart, "unrelated layers leave the shell alone")
@@ -304,8 +311,7 @@ def main():
                     time.sleep(0.02)
                 (root / "suspend-fail").unlink()
                 wait_suspended(before_failure + 2)
-                new_commands = [json.loads(line) for line in commands_path.read_text().splitlines()
-                                [len(commands_before_restart):]]
+                new_commands = read_commands(commands_path)[commands_before_restart:]
                 check(not any(command["cmd"] in ("load", "fade") for command in new_commands),
                       "shell restart does not reload the video or resend its fade", json.dumps(new_commands))
                 result = subprocess.run(cli + ["status"], env=env, capture_output=True, text=True, timeout=5)
@@ -346,9 +352,7 @@ def main():
                 recovered = False
                 deadline = time.monotonic() + 8
                 while time.monotonic() < deadline:
-                    lines = commands_path.read_text().splitlines()
-                    loads = [json.loads(line).get("path", "") for line in lines
-                             if json.loads(line).get("cmd") == "load"]
+                    loads = [cmd["path"] for cmd in read_commands(commands_path) if cmd["cmd"] == "load"]
                     if len(loads) >= 2 and loads[-1].endswith("good.mp4"):
                         recovered = True
                         break
@@ -369,8 +373,7 @@ def main():
                 # A video that kills the renderer each time it loads is given
                 # up on after a few restarts, and the last good video comes back.
                 def loads_of(name):
-                    requests = map(json.loads, commands_path.read_text().splitlines())
-                    return [request["path"] for request in requests
+                    return [request["path"] for request in read_commands(commands_path)
                             if request["cmd"] == "load" and request["path"].endswith(name)]
                 good_loads = len(loads_of("/good.mp4"))
                 check(call(daemon_socket, "set", path=str(root / "crash.mp4"))["status"] == "ok",
@@ -411,8 +414,7 @@ def main():
                 looped = False
                 deadline = time.monotonic() + 8
                 while time.monotonic() < deadline:
-                    loads = [json.loads(line).get("path", "") for line in commands_path.read_text().splitlines()
-                             if json.loads(line).get("cmd") == "load"]
+                    loads = [cmd["path"] for cmd in read_commands(commands_path) if cmd["cmd"] == "load"]
                     if loads and loads[-1].endswith("backgrounds/loops/road.mp4"):
                         looped = True
                         break
@@ -479,8 +481,7 @@ def main():
                 # The theme-set hook's refresh leaves a loop alone that already
                 # plays, unless a theme put another file at the same path.
                 def road_commands():
-                    commands = map(json.loads, commands_path.read_text().splitlines())
-                    return [request for request in commands if request["cmd"] == "load" and
+                    return [request for request in read_commands(commands_path) if request["cmd"] == "load" and
                             request["path"].endswith("loops/road.mp4")]
 
                 def road_loads():
@@ -584,9 +585,7 @@ def main():
 
                 # Choosing that still again tries its loop again.
                 def loop_loads():
-                    return sum(1 for line in commands_path.read_text().splitlines()
-                               if json.loads(line).get("cmd") == "load" and
-                               json.loads(line).get("path", "").endswith("loops/reject-road.mp4"))
+                    return len(loads_of("loops/reject-road.mp4"))
                 tries = loop_loads()
                 check(call(daemon_socket, "set", path=str(root / "backgrounds/road.png"))["status"] == "ok",
                       "daemon accepts another still")
@@ -705,7 +704,7 @@ def main():
                 result = subprocess.run(cli + ["intro", "good.mp4"], env=env, cwd=root,
                                         capture_output=True, text=True, timeout=8)
                 check(result.returncode == 0, "the CLI resolves relative intro paths and detects EOF", result.stderr)
-                intro_commands = [json.loads(line) for line in commands_path.read_text().splitlines()]
+                intro_commands = read_commands(commands_path)
                 intro_load = next(command for command in reversed(intro_commands)
                                   if command.get("cmd") == "load" and command.get("once"))
                 check(intro_load.get("from") == str(root / "still.png"),
@@ -746,12 +745,11 @@ def main():
                         break
                     time.sleep(0.1)
                 check(renderer_parked, "the intro's renderer releases its media after handing the still back")
-                commands_before = len(commands_path.read_text().splitlines())
+                commands_before = len(read_commands(commands_path))
                 result = subprocess.run(cli + ["intro", "--start", "first-frame", "good.mp4"], env=env, cwd=root,
                                         capture_output=True, text=True, timeout=8)
                 check(result.returncode == 0, "an intro started on its first frame plays to its end", result.stderr)
-                direct_commands = [json.loads(line) for line in
-                                   commands_path.read_text().splitlines()[commands_before:]]
+                direct_commands = read_commands(commands_path)[commands_before:]
                 direct_load = next((command for command in direct_commands
                                     if command.get("cmd") == "load" and command.get("once")), {})
                 check(direct_load and "from" not in direct_load,
@@ -805,15 +803,13 @@ def main():
                 check(reply.get("status") == "error" and "still or first-frame" in reply.get("message", ""),
                       "the daemon rejects an unknown intro start", json.dumps(reply))
 
-                previous_loads = [json.loads(line) for line in commands_path.read_text().splitlines()
-                                  if json.loads(line).get("cmd") == "load"]
+                previous_loads = [cmd for cmd in read_commands(commands_path) if cmd["cmd"] == "load"]
                 check(call(daemon_socket, "resume")["status"] == "ok", "resume command accepted")
                 check(call(daemon_socket, "set", path=str(root / "good.mp4"))["status"] == "ok",
                       "daemon accepts a video after a shell still")
                 deadline = time.monotonic() + 5
                 while time.monotonic() < deadline:
-                    loads = [json.loads(line) for line in commands_path.read_text().splitlines()
-                             if json.loads(line).get("cmd") == "load"]
+                    loads = [cmd for cmd in read_commands(commands_path) if cmd["cmd"] == "load"]
                     if len(loads) > len(previous_loads):
                         break
                     time.sleep(0.05)
@@ -839,8 +835,7 @@ def main():
                 deadline = time.monotonic() + 10
                 restarted = []
                 while time.monotonic() < deadline and not restarted:
-                    restarted = [json.loads(line) for line in commands_path.read_text().splitlines()
-                                 if json.loads(line).get("cmd") == "load"][len(loads):]
+                    restarted = [cmd for cmd in read_commands(commands_path) if cmd["cmd"] == "load"][len(loads):]
                     time.sleep(0.1)
                 check(restarted and restarted[0]["path"] == str(root / "good.mp4"),
                       "the daemon reloads the video on the slow renderer", json.dumps(restarted))

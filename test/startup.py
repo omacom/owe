@@ -8,7 +8,7 @@ import sys
 import tempfile
 import time
 
-from daemon import MOCK, call
+from daemon import MOCK, call, read_commands
 
 binary = Path(sys.argv[1]).resolve()
 
@@ -63,7 +63,7 @@ for selected, intro, then in cases:
             (root / 'missing@32x9.mp4').write_bytes(b'wide')
 
         def sent():
-            return [json.loads(line) for line in commands.read_text().splitlines()] if commands.exists() else []
+            return read_commands(commands)
 
         def shell_calls():
             return shell_log.read_text().splitlines() if shell_log.exists() else []
@@ -184,7 +184,7 @@ with tempfile.TemporaryDirectory(prefix='owe-start-') as directory:
         try:
             wait(lambda: sock.exists(), 4, lambda: log_path.read_text())
             def intro_loads():
-                return [cmd for cmd in map(json.loads, commands.read_text().splitlines()) if cmd['cmd'] == 'load']
+                return [cmd for cmd in read_commands(commands) if cmd['cmd'] == 'load']
 
             for case in ('rename', 'copy', 'different-copy', 'replace', 'edit', 'remove', 'add', 'fifo', 'reprepare'):
                 staged = root / case / 'staged/intros'
