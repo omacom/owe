@@ -205,6 +205,7 @@ def main():
         current = root / "omarchy/current"
         current.mkdir(parents=True)
         (root / "good.mp4").write_bytes(b"test")
+        (root / "good@32x9.mp4").write_bytes(b"wide")
         (root / "reject.mp4").write_bytes(b"not a video")
         (root / "bad.mp4").write_bytes(b"test")
         (root / "crash.mp4").write_bytes(b"test")
@@ -266,6 +267,8 @@ def main():
                         break
                     time.sleep(0.05)
                 check(loaded, "daemon loaded the initial video")
+                initial = next(command for command in map(json.loads, lines) if command["cmd"] == "load")
+                check("panorama" not in initial, "ordinary videos ignore matching sidecars", json.dumps(initial))
                 disable = False
                 deadline = time.monotonic() + 8
                 while time.monotonic() < deadline:
@@ -401,6 +404,8 @@ def main():
                 (root / "backgrounds/loops").mkdir(parents=True)
                 (root / "backgrounds/road.png").write_bytes(b"test")
                 (root / "backgrounds/loops/road.mp4").write_bytes(b"test")
+                wide = root / "backgrounds/loops/road@32x9.mp4"
+                os.mkfifo(wide)
                 check(call(daemon_socket, "set", path=str(root / "backgrounds/road.png"))["status"] == "ok",
                       "daemon accepts a still with a theme loop")
                 looped = False
@@ -473,10 +478,16 @@ def main():
 
                 # The theme-set hook's refresh leaves a loop alone that already
                 # plays, unless a theme put another file at the same path.
-                def road_loads():
+                def road_commands():
                     commands = map(json.loads, commands_path.read_text().splitlines())
-                    return sum(1 for request in commands if request.get("cmd") == "load" and
-                               request.get("path", "").endswith("loops/road.mp4"))
+                    return [request for request in commands if request["cmd"] == "load" and
+                            request["path"].endswith("loops/road.mp4")]
+
+                def road_loads():
+                    return len(road_commands())
+
+                def road_load():
+                    return road_commands()[-1]
 
                 def loop_ready(loads):
                     deadline = time.monotonic() + 8
@@ -492,13 +503,30 @@ def main():
                 check(call(daemon_socket, "refresh")["status"] == "ok", "the daemon accepts a refresh during a loop")
                 check(call(daemon_socket, "status")["source_path"].endswith("loops/road.mp4"),
                       "a refresh keeps an unchanged loop playing")
-                for name in ("road.png", "loops/road.mp4"):
+
+                check("panorama" not in road_load(), "a non-regular companion is ignored")
+                wide.unlink()
+                wide.write_bytes(b"wide")
+                check(call(daemon_socket, "refresh")["status"] == "ok", "refresh after adding a panorama")
+                loads += 1
+                check(loop_ready(loads) and road_load().get("panorama") == str(wide),
+                      "a new panorama is sent beside the original loop", json.dumps(road_load()))
+                check(call(daemon_socket, "refresh")["status"] == "ok" and
+                      call(daemon_socket, "status")["source_path"].endswith("loops/road.mp4") and road_loads() == loads,
+                      "refresh keeps both unchanged clips playing")
+                for name in ("road.png", "loops/road.mp4", "loops/road@32x9.mp4"):
                     (root / "backgrounds/new").write_bytes(b"test")
                     (root / "backgrounds/new").rename(root / "backgrounds" / name)
                     check(call(daemon_socket, "refresh")["status"] == "ok", "the daemon accepts a refresh")
                     loads += 1
                     check(loop_ready(loads), f"a refresh reloads the loop after {name} was replaced",
                           f"{road_loads()} loads, expected {loads}")
+
+                wide.unlink()
+                check(call(daemon_socket, "refresh")["status"] == "ok", "refresh after removing a panorama")
+                loads += 1
+                check(loop_ready(loads) and "panorama" not in road_load(),
+                      "removing the panorama reloads the original alone", json.dumps(road_load()))
 
                 loop = root / "backgrounds/loops/road.mp4"
                 previous = loop.stat()
@@ -521,6 +549,7 @@ def main():
                       f"{road_loads()} loads, expected {loads}")
 
                 # owe refresh rebuilds the source from the still during a loop.
+                wide.write_bytes(b"wide")
                 result = subprocess.run(cli + ["refresh"], env=env, capture_output=True, text=True, timeout=5)
                 check(result.returncode == 0, "owe refresh succeeds during a loop", result.stderr)
                 check(not call(daemon_socket, "status")["source_path"].endswith("loops/road.mp4"),
@@ -535,6 +564,13 @@ def main():
                         break
                     time.sleep(0.1)
                 check(resumed, "the theme loop comes back after a refresh")
+                loads += 1
+                check(loop_ready(loads) and road_load().get("panorama") == str(wide),
+                      "a forced refresh also supplies the companion")
+                check(call(daemon_socket, "set", path=str(loop))["status"] == "ok",
+                      "the loop file can be chosen as an ordinary video")
+                check(loop_ready(loads + 1) and "panorama" not in road_load(),
+                      "choosing the same clip directly does not reuse the theme panorama")
 
                 # A loop the renderer cannot play gives way to its own still.
                 (root / "backgrounds/reject-road.png").write_bytes(b"test")
@@ -674,6 +710,9 @@ def main():
                                   if command.get("cmd") == "load" and command.get("once"))
                 check(intro_load.get("from") == str(root / "still.png"),
                       "the intro prepares from the exact shell still", json.dumps(intro_load))
+                check(intro_load["path"] == str(root / "good.mp4") and
+                      intro_load.get("panorama") == str(root / "good@32x9.mp4"),
+                      "the intro loads both clips without replacing the selected path", json.dumps(intro_load))
                 check(any(command.get("cmd") == "intro-show" for command in intro_commands) and
                       any(command.get("cmd") == "intro-finish" and command.get("path") == str(root / "still.png")
                           for command in intro_commands),
@@ -717,6 +756,8 @@ def main():
                                     if command.get("cmd") == "load" and command.get("once")), {})
                 check(direct_load and "from" not in direct_load,
                       "an intro started on its first frame prepares no still", json.dumps(direct_commands))
+                check(direct_load.get("panorama") == str(root / "good@32x9.mp4"),
+                      "an unprepared first-frame intro receives the panorama", json.dumps(direct_load))
                 check(not any(command.get("cmd") == "intro-show" for command in direct_commands) and
                       any(command.get("cmd") == "intro-finish" and command.get("path") == str(root / "still.png")
                           for command in direct_commands),

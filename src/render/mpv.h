@@ -9,7 +9,12 @@ struct owe_output;
 struct owe_mpv *owe_mpv_new(struct owe_wayland *wl);
 void owe_mpv_free(struct owe_mpv *m);
 
-int owe_mpv_load(struct owe_mpv *m, const char *path, bool loop);
+int owe_mpv_load(struct owe_mpv *m, const char *path, const char *panorama, bool loop);
+void owe_mpv_outputs_changed(struct owe_mpv *m);
+struct owe_mpv *owe_mpv_secondary(struct owe_mpv *m);
+struct owe_mpv *owe_mpv_for_output(struct owe_mpv *m, const struct owe_output *out);
+bool owe_mpv_is_panorama(struct owe_mpv *m);
+void owe_mpv_request_frames(struct owe_mpv *m);
 void owe_mpv_stop(struct owe_mpv *m);
 void owe_mpv_set_paused(struct owe_mpv *m, bool paused);
 void owe_mpv_set_muted(struct owe_mpv *m, bool muted);

@@ -280,34 +280,6 @@ int owed_supervisor_send(struct owed_supervisor *s, const char *line, char *repl
     return 0;
 }
 
-int owed_supervisor_load(struct owed_supervisor *s, const char *path, const char *kind,
-                         const char *from, bool hold) {
-    char *line = NULL;
-    char reply[8192];
-    char *qp = owe_json_quote(path), *qk = owe_json_quote(kind);
-    char *qf = from && *from ? owe_json_quote(from) : NULL;
-    int rc = -1;
-    if (qp && qk) {
-        if (qf) {
-            if (asprintf(&line, "{\"cmd\":\"load\",\"path\":%s,\"kind\":%s,\"from\":%s,\"hold\":%s}",
-                         qp, qk, qf, hold ? "true" : "false") >= 0)
-                rc = owed_supervisor_send(s, line, reply, sizeof(reply));
-        } else if (asprintf(&line, "{\"cmd\":\"load\",\"path\":%s,\"kind\":%s,\"async\":true}", qp, qk) >= 0) {
-            rc = owed_supervisor_send(s, line, reply, sizeof(reply));
-        }
-    }
-    free(qp);
-    free(qk);
-    free(qf);
-    free(line);
-    if (rc != 0) return -1;
-    if (!owe_json_ok(reply)) {
-        OWE_ERROR("renderer load rejected: %s", reply);
-        return -1;
-    }
-    return 0;
-}
-
 static int send_ok(struct owed_supervisor *s, const char *line) {
     char reply[1024];
     return owed_supervisor_send(s, line, reply, sizeof(reply)) == 0 && owe_json_ok(reply) ? 0 : -1;

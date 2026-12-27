@@ -34,6 +34,7 @@ struct owe_wayland {
     owe_output_t *outputs;
     int output_count;
     bool registry_ready;
+    bool geometry_changed;
     struct pending_output *pending_outputs;
 };
 
@@ -166,6 +167,7 @@ static void layer_configure(void *data, struct zwlr_layer_surface_v1 *surface, u
     }
     out->frame_ready = 1;
     output_update_size(out);
+    out->owner->geometry_changed = true;
     OWE_DEBUG("layer configure %s %dx%d buffer %dx%d", out->name, out->width, out->height,
               out->buffer_w, out->buffer_h);
     zwlr_layer_surface_v1_ack_configure(surface, serial);
@@ -304,6 +306,7 @@ static void output_free(struct owe_wayland *wl, owe_output_t *out) {
         if (*link == out) {
             *link = out->next;
             wl->output_count--;
+            wl->geometry_changed = true;
             break;
         }
     }
@@ -716,6 +719,7 @@ void owe_wayland_render_pending(struct owe_wayland *wl) {
     owe_output_t *out;
     int want_video = 0;
     int rendered_video = 0;
+    bool rendered_second = false;
     bool rendered_transition = false;
     if (!wl) {
         return;
@@ -723,6 +727,10 @@ void owe_wayland_render_pending(struct owe_wayland *wl) {
     app = owe_app_get();
     if (!app || !app->egl) {
         return;
+    }
+    if (wl->geometry_changed) {
+        wl->geometry_changed = false;
+        owe_mpv_outputs_changed(app->mpv);
     }
     if (app->preparing) {
         owe_wayland_flush(wl);
@@ -756,11 +764,12 @@ void owe_wayland_render_pending(struct owe_wayland *wl) {
                 continue;
             }
             out->frame_pending = 0;
+            struct owe_mpv *player = owe_mpv_for_output(app->mpv, out);
             if (app->intro_waiting && app->transition &&
                 owe_still_has_image(app->transition)) {
                 owe_still_render_opaque(app->transition, out);
                 opaque = owe_still_opaque(app->transition);
-            } else if (want_video && !owe_mpv_has_frame(app->mpv)) {
+            } else if (owe_mpv_has_video(player) && !owe_mpv_has_frame(player)) {
                 /* Until mpv has decoded a frame, drawing the video renders
                  * black. Hold the outgoing still, or leave the surface as it
                  * is: a new one stays unmapped over the shell's still. */
@@ -772,13 +781,13 @@ void owe_wayland_render_pending(struct owe_wayland *wl) {
                     continue;
                 }
             } else if (want_video) {
-                owe_mpv_render_output(app->mpv, out);
+                owe_mpv_render_output(player, out);
                 video_drawn = true;
             } else if (app->still && owe_still_has_image(app->still)) {
                 fading = !owe_still_render_output(app->still, out);
                 opaque = !fading && owe_still_opaque(app->still) && !owe_still_fades_out(app->still);
             } else if (app->mpv && owe_mpv_has_video(app->mpv)) {
-                owe_mpv_render_output(app->mpv, out);
+                owe_mpv_render_output(player, out);
                 video_drawn = true;
             } else if (app->transition && owe_still_has_image(app->transition)) {
                 /* The prepared outgoing still is the renderer's first buffer
@@ -793,7 +802,9 @@ void owe_wayland_render_pending(struct owe_wayland *wl) {
                 owe_egl_clear_output(app->egl, out, 0.0f, 0.0f, 0.0f, 1.0f);
             }
             if (video_drawn && owe_still_has_image(app->transition)) {
-                fading = !owe_still_render_overlay(app->transition, out);
+                /* The companion already starts/ends on the wide still. A
+                 * cover crop of its original here would zoom the scene. */
+                fading = !owe_still_render_overlay(app->transition, out, !owe_mpv_is_panorama(player));
                 transition_drawn = true;
             }
             out->fading = fading;
@@ -836,10 +847,12 @@ void owe_wayland_render_pending(struct owe_wayland *wl) {
                                  !owe_still_held(app->transition)))) {
                 out->intro_swaps++;
             }
-            if (video_drawn) rendered_video = 1;
+            if (video_drawn && player == app->mpv) rendered_video = 1;
+            if (video_drawn && player != app->mpv) rendered_second = true;
             if (transition_drawn) rendered_transition = true;
         }
         if (want_video && rendered_video) owe_mpv_report_swap(app->mpv);
+        if (want_video && rendered_second) owe_mpv_report_swap(owe_mpv_secondary(app->mpv));
     }
     if (rendered_transition && owe_still_has_image(app->transition) &&
         owe_still_fade_done(app->transition) && owe_still_fades_out(app->transition)) {

@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <epoxy/gl.h>
@@ -21,6 +22,18 @@
 #include "render.h"
 #include "wayland.h"
 
+/* A pair only exists for theme clips with a panoramic companion. Pin both
+ * files: a prepared intro can move between directories before playback, and
+ * the daemon releases its own descriptors once the first frame is ready. */
+struct views {
+    int original_fd;
+    int panorama_fd;
+    bool loop;
+    bool starting;
+    bool paused;
+    struct owe_mpv *second;
+};
+
 struct owe_mpv {
     struct owe_wayland *wl;
     mpv_handle *handle;
@@ -31,6 +44,9 @@ struct owe_mpv {
     int repeats;
     /* The length of one copy, read from the file when it was loaded. */
     double copy_length;
+    struct views *views;
+    bool panorama;
+    bool updated;
     bool has_video;
     bool paused;
     bool pause_known;
@@ -398,10 +414,30 @@ struct owe_mpv *owe_mpv_new(struct owe_wayland *wl) {
     return m;
 }
 
+/* loadfile opens the original asynchronously. Keep its descriptor pinned
+ * after a failed panorama until playback stops or is replaced. */
+static void disable_panorama(struct views *v) {
+    owe_mpv_free(v->second);
+    v->second = NULL;
+    v->starting = false;
+    if (v->panorama_fd >= 0) close(v->panorama_fd);
+    v->panorama_fd = -1;
+}
+
+static void release_views(struct owe_mpv *m) {
+    struct views *v = m->views;
+    if (!v) return;
+    disable_panorama(v);
+    if (v->original_fd >= 0) close(v->original_fd);
+    free(v);
+    m->views = NULL;
+}
+
 void owe_mpv_free(struct owe_mpv *m) {
     if (!m) {
         return;
     }
+    release_views(m);
     if (m->ctx) {
         owe_egl_make_current(owe_app_get()->egl);
         mpv_render_context_set_update_callback(m->ctx, NULL, NULL);
@@ -434,8 +470,15 @@ void owe_mpv_free(struct owe_mpv *m) {
 #define LOOP_COPIES 256
 #define LOOP_EDL_MAX (1 << 20)
 
-/* The length of one copy when the file can play as an EDL of copies, and 0
- * otherwise. mpv takes each copy from 0 for the file's length, so this needs:
+/* Allow a pixel of rounding at fractional scale, but don't turn a 21:9
+ * monitor or the combined bounds of two different monitors into a 32:9. */
+static bool panoramic(int w, int h) {
+    return w > 0 && h > 0 && llabs(9LL * w - 32LL * h) <= 32;
+}
+
+/* The length of one copy when the file can play as an EDL of copies, 0 for
+ * ordinary playback, or -1 to reject an invalid optional panorama. mpv
+ * takes each copy from 0 for the file's length, so this needs:
  * - the first frame's timestamp at 0: a file that starts later, has negative
  *   leading timestamps, or lacks an MP4 edit list loses frames on every copy;
  * - a known length that includes the last frame's display time, which MP4/MOV
@@ -447,7 +490,7 @@ void owe_mpv_free(struct owe_mpv *m) {
  * file (finding stream info decoded frames and took up to 300 ms), and it
  * opens local files of those containers only, so a playlist or a FIFO can't
  * block the renderer. */
-static double loop_copy_length(const char *path) {
+static double clip_length(const char *path, bool panorama) {
     AVFormatContext *fmt = NULL;
     AVDictionary *options = NULL;
     AVPacket *packet;
@@ -455,10 +498,12 @@ static double loop_copy_length(const char *path) {
     double length = -1.0;
     int video = -1;
     bool audio = false;
-    av_dict_set(&options, "format_whitelist", "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm", 0);
+    av_dict_set(&options, "format_whitelist", panorama ? "mov,mp4,m4a,3gp,3g2,mj2" :
+                "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm", 0);
     av_dict_set(&options, "protocol_whitelist", "file", 0);
     if (avformat_open_input(&fmt, path, NULL, &options) < 0) {
         av_dict_free(&options);
+        if (panorama) return -1;
         OWE_INFO("Loop plays on its own: not an MP4 or Matroska file");
         return 0.0;
     }
@@ -478,6 +523,16 @@ static double loop_copy_length(const char *path) {
     if (fmt->duration != AV_NOPTS_VALUE && fmt->duration > 0) {
         length = (double)fmt->duration / AV_TIME_BASE;
     }
+    /* The optional view is silent, square-pixel MP4. Check the header in
+     * the same pass as the loop timing, before handing a file to mpv. */
+    if (panorama) {
+        const AVCodecParameters *codec = video < 0 ? NULL : fmt->streams[video]->codecpar;
+        if (!codec || audio || !panoramic(codec->width, codec->height) ||
+            (codec->sample_aspect_ratio.num && codec->sample_aspect_ratio.num != codec->sample_aspect_ratio.den)) {
+            avformat_close_input(&fmt);
+            return -1;
+        }
+    }
     /* The earliest timestamp of the first few video packets, in case the
      * first packet is not the first frame shown. */
     packet = audio ? NULL : av_packet_alloc();
@@ -491,6 +546,7 @@ static double loop_copy_length(const char *path) {
     }
     av_packet_free(&packet);
     avformat_close_input(&fmt);
+    if (panorama && (first == AV_NOPTS_VALUE || length <= 0)) return -1;
     if (audio) {
         OWE_INFO("Loop plays on its own: it has an audio track");
         return 0.0;
@@ -527,19 +583,23 @@ static char *loop_edl(const char *path, int *copies) {
     return edl;
 }
 
-int owe_mpv_load(struct owe_mpv *m, const char *path, bool loop) {
+static int load_view(struct owe_mpv *m, const char *path, bool loop, bool panorama, double start_at) {
     char *edl = NULL;
     int copies = 1;
     double length = 0.0;
     const char *cmd[] = { "loadfile", path, "replace", NULL };
     int rc;
-    if (!m || !path || !*path) {
-        return -1;
-    }
-    if (loop && (length = loop_copy_length(path)) > 0 && (edl = loop_edl(path, &copies))) {
+    if (loop || panorama) length = clip_length(path, panorama);
+    if (length < 0) return -1;
+    if (loop && length > 0 && (edl = loop_edl(path, &copies))) {
         cmd[1] = edl;
     }
     mpv_set_property_string(m->handle, "loop-file", loop ? "inf" : "no");
+    /* A hotplug joins the running view at its current position. Seeking
+     * after FILE_LOADED would briefly present the beginning of the clip. */
+    char start[48] = "none";
+    if (start_at > 0) snprintf(start, sizeof(start), "%.6f", start_at);
+    mpv_set_property_string(m->handle, "start", start);
     rc = mpv_command(m->handle, cmd);
     free(edl);
     if (rc < 0) {
@@ -552,6 +612,7 @@ int owe_mpv_load(struct owe_mpv *m, const char *path, bool loop) {
     m->copy_length = copies > 1 ? length : 0.0;
     m->error[0] = '\0';
     m->has_video = true;
+    m->panorama = panorama;
     /* Keep-open can change mpv's pause state at EOF. Reapply policy after each load. */
     m->pause_known = false;
     m->ready = false;
@@ -561,13 +622,108 @@ int owe_mpv_load(struct owe_mpv *m, const char *path, bool loop) {
     return 0;
 }
 
+struct owe_mpv *owe_mpv_secondary(struct owe_mpv *m) {
+    return m && m->views ? m->views->second : NULL;
+}
+
+struct owe_mpv *owe_mpv_for_output(struct owe_mpv *m, const struct owe_output *out) {
+    struct owe_mpv *second = owe_mpv_secondary(m);
+    return second && panoramic(out->width, out->height) ? second : m;
+}
+
+bool owe_mpv_is_panorama(struct owe_mpv *m) {
+    return m && m->panorama;
+}
+
+static int pin_clip(const char *path) {
+    struct stat st;
+    int fd = open(path, O_PATH | O_CLOEXEC);
+    if (fd < 0) return -1;
+    if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && faccessat(fd, "", R_OK, AT_EMPTY_PATH) == 0) return fd;
+    close(fd);
+    return -1;
+}
+
+static int load_pinned(struct owe_mpv *player, struct views *v, bool wide, double pos) {
+    char path[64];
+    snprintf(path, sizeof(path), "/proc/self/fd/%d", wide ? v->panorama_fd : v->original_fd);
+    return load_view(player, path, v->loop, wide, pos);
+}
+
+/* A single shape only needs one decoder, even with several monitors. Only
+ * a mixed desktop needs a second one, and the primary then plays the original. */
+static int select_views(struct owe_mpv *m, bool initial) {
+    struct views *v = m->views;
+    if (v->panorama_fd < 0) return 0;
+    bool normal = false, wide = false;
+    for (owe_output_t *out = owe_wayland_outputs(m->wl); out; out = out->next) {
+        if (!out->configured) continue;
+        if (panoramic(out->width, out->height)) wide = true;
+        else normal = true;
+    }
+    bool wide_only = wide && !normal;
+    bool mixed = wide && normal;
+    if (!initial && wide_only == m->panorama && mixed == (v->second != NULL)) return 0;
+
+    double pos = initial ? 0 : owe_mpv_time_pos(m);
+    bool paused = v->starting ? v->paused : m->paused;
+    v->starting = false;
+    owe_mpv_free(v->second);
+    v->second = NULL;
+    if (mixed) {
+        owe_egl_make_current(owe_app_get()->egl);
+        v->second = owe_mpv_new(m->wl);
+        if (v->second) {
+            owe_mpv_set_muted(v->second, true);
+            owe_mpv_set_paused(v->second, true);
+            if (load_pinned(v->second, v, true, pos) != 0) disable_panorama(v);
+        } else {
+            disable_panorama(v);
+        }
+    }
+    if (initial || wide_only != m->panorama) {
+        if (v->second) owe_mpv_set_paused(m, true);
+        if (load_pinned(m, v, wide_only, pos) != 0) {
+            if (!wide_only || load_pinned(m, v, false, pos) != 0) return -1;
+            disable_panorama(v);
+            owe_mpv_set_paused(m, paused);
+            return 0;
+        }
+        v->starting = v->second != NULL;
+    }
+    owe_mpv_set_paused(m, paused);
+    return 0;
+}
+
+void owe_mpv_outputs_changed(struct owe_mpv *m) {
+    if (m && m->views && select_views(m, false) != 0) {
+        snprintf(m->error, sizeof(m->error), "Cannot load theme video after display change");
+    }
+}
+
+int owe_mpv_load(struct owe_mpv *m, const char *path, const char *panorama, bool loop) {
+    if (!m || !path || !*path) return -1;
+    release_views(m);
+    if (panorama && *panorama && (m->views = calloc(1, sizeof(*m->views)))) {
+        struct views *v = m->views;
+        v->original_fd = pin_clip(path);
+        v->panorama_fd = pin_clip(panorama);
+        v->loop = loop;
+        if (v->original_fd >= 0 && v->panorama_fd >= 0 && select_views(m, true) == 0) return 0;
+        release_views(m);
+    }
+    return load_view(m, path, loop, false, 0);
+}
+
 void owe_mpv_stop(struct owe_mpv *m) {
     const char *cmd[] = { "stop", NULL };
     if (!m) {
         return;
     }
+    release_views(m);
     mpv_command(m->handle, cmd);
     m->has_video = false;
+    m->panorama = false;
     m->path[0] = '\0';
     m->repeats = 1;
     m->copy_length = 0.0;
@@ -580,6 +736,12 @@ void owe_mpv_stop(struct owe_mpv *m) {
 
 void owe_mpv_set_paused(struct owe_mpv *m, bool paused) {
     int v;
+    if (m && m->views) {
+        /* Start the two decoders together, not a decoder startup apart. */
+        m->views->paused = paused;
+        if (m->views->starting) paused = true;
+        if (m->views->second) owe_mpv_set_paused(m->views->second, paused || owe_app_get()->feeding);
+    }
     if (!m || (m->pause_known && m->paused == paused)) {
         return;
     }
@@ -603,7 +765,8 @@ void owe_mpv_set_muted(struct owe_mpv *m, bool muted) {
 }
 
 bool owe_mpv_eof(struct owe_mpv *m) {
-    return m && m->eof;
+    struct owe_mpv *second = owe_mpv_secondary(m);
+    return m && m->eof && (!second || second->eof);
 }
 
 bool owe_mpv_has_video(struct owe_mpv *m) {
@@ -620,7 +783,15 @@ int owe_mpv_loop_copies(struct owe_mpv *m) {
 }
 
 bool owe_mpv_ready(struct owe_mpv *m) {
-    return m && m->ready;
+    struct owe_mpv *second = owe_mpv_secondary(m);
+    if (!second) return m && m->ready;
+    if (m->ready && second->ready) return true;
+    if ((!m->ready && !second->ready) || !m->has_frame || !second->has_frame) return false;
+    /* A covered screen need not swap. Wait for both views otherwise. */
+    for (owe_output_t *out = owe_wayland_outputs(m->wl); out; out = out->next)
+        if (out->configured && out->egl_surface && !out->skip_render && !out->drm_off &&
+            !owe_mpv_for_output(m, out)->ready) return false;
+    return true;
 }
 
 const char *owe_mpv_path(struct owe_mpv *m) {
@@ -646,7 +817,7 @@ int owe_mpv_fd(struct owe_mpv *m) {
     return m ? m->wakeup_pipe[0] : -1;
 }
 
-bool owe_mpv_process_updates(struct owe_mpv *m) {
+static bool process_view(struct owe_mpv *m) {
     char buf[128];
     uint64_t flags;
     bool resized = false;
@@ -706,12 +877,59 @@ bool owe_mpv_process_updates(struct owe_mpv *m) {
     }
     owe_egl_make_current(owe_app_get()->egl);
     flags = mpv_render_context_update(m->ctx);
-    if ((flags & MPV_RENDER_UPDATE_FRAME) && m->file_loaded) m->has_frame = true;
+    if ((flags & MPV_RENDER_UPDATE_FRAME) && !m->has_frame) {
+        /* A redraw of the previous clip can arrive after FILE_LOADED.
+         * Don't expose it as a ready frame of the new shape. */
+        mpv_render_frame_info info = {0};
+        mpv_render_context_get_info(m->ctx, (mpv_render_param){MPV_RENDER_PARAM_NEXT_FRAME_INFO, &info});
+        if (!(info.flags & MPV_RENDER_FRAME_INFO_PRESENT)) return false;
+        if (info.flags & (MPV_RENDER_FRAME_INFO_REDRAW | MPV_RENDER_FRAME_INFO_REPEAT)) {
+            int skip = 1;
+            mpv_render_param discard[] = {{MPV_RENDER_PARAM_SKIP_RENDERING, &skip}, {0}};
+            mpv_render_context_render(m->ctx, discard);
+            return false;
+        }
+        m->has_frame = m->file_loaded;
+    }
     /* A frame drawn before mpv reported the video's size does not count as
      * ready. A paused video sends no further frame, so its size arriving
      * draws it again. */
     return (flags & MPV_RENDER_UPDATE_FRAME) != 0 ||
            (resized && m->has_frame && !m->ready && owe_mpv_video_size(m, NULL, NULL) == 0);
+}
+
+bool owe_mpv_process_updates(struct owe_mpv *m) {
+    if (!m) return false;
+    m->updated = process_view(m);
+    struct views *v = m->views;
+    if (!v) return m->updated;
+    struct owe_mpv *second = v->second;
+    if (second) second->updated = process_view(second);
+    struct owe_mpv *wide = m->panorama ? m : second;
+    if (wide && (*wide->error || (wide->eof && !wide->has_frame))) {
+        /* A failed optional decode must not retire the whole theme loop. */
+        OWE_WARN("Panoramic clip failed, using the original on all outputs");
+        bool paused = v->paused;
+        if (m->panorama && load_pinned(m, v, false, 0) != 0)
+            snprintf(m->error, sizeof(m->error), "Cannot load original theme video");
+        disable_panorama(v);
+        owe_mpv_set_paused(m, paused);
+        m->updated = true;
+        return true;
+    }
+    if (v->starting && m->has_frame && second->has_frame) {
+        v->starting = false;
+        owe_mpv_set_paused(m, v->paused);
+        m->updated = second->updated = true;
+    }
+    return !v->starting && (m->updated || (second && second->updated));
+}
+
+/* Each frame wakes only the surfaces that display it. A second decoder
+ * mustn't double the swap rate on either monitor. */
+void owe_mpv_request_frames(struct owe_mpv *m) {
+    for (owe_output_t *out = owe_wayland_outputs(m->wl); out; out = out->next)
+        if (owe_mpv_for_output(m, out)->updated) out->frame_pending = 1;
 }
 
 bool owe_mpv_has_frame(struct owe_mpv *m) {
@@ -860,6 +1078,11 @@ static int render_frame(struct owe_mpv *m, int w, int h, FILE *snapshot) {
 }
 
 int owe_mpv_prepare_frame(struct owe_mpv *m, int w, int h) {
+    struct owe_mpv *second = owe_mpv_secondary(m);
+    if (second) {
+        if (render_frame(second, w, h, NULL) != 0) return -1;
+        owe_mpv_report_swap(second);
+    }
     return render_frame(m, w, h, NULL);
 }
 
@@ -885,6 +1108,7 @@ int owe_mpv_snapshot(struct owe_mpv *m, const char *path, int w, int h) {
  * 200 ms. No position exists before that frame. */
 double owe_mpv_time_pos(struct owe_mpv *m) {
     double pos = -1.0;
+    if (m && !m->ready && owe_mpv_secondary(m)) m = owe_mpv_secondary(m);
     if (m && m->handle && m->ready) {
         mpv_get_property(m->handle, "time-pos", MPV_FORMAT_DOUBLE, &pos);
         /* A loop plays as copies of the file: report the position within

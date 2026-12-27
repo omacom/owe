@@ -148,7 +148,7 @@ static void tick(void) {
     if (owe_mpv_process_updates(app.mpv)) {
         if (app.preparing && !owe_mpv_ready(app.mpv)) {
             if (owe_mpv_prepare_frame(app.mpv, 128, 72) == 0) owe_mpv_report_swap(app.mpv);
-        } else owe_app_request_render();
+        } else owe_mpv_request_frames(app.mpv);
     }
     for (int i = 0; i < 2; i++) {
         if (callbacks_enabled && outputs[i].frame_callback) frame_done(&outputs[i], outputs[i].frame_callback, 0);
@@ -277,6 +277,84 @@ static void make_media(void) {
     char *mp4[] = {"ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=blue:s=128x72:r=30:d=3",
                    "-c:v", "libx264", "-threads", "1", "-pix_fmt", "yuv420p", path, NULL};
     CHECK(owe_spawn_capture("ffmpeg", mp4, log, sizeof(log), 10000) == 0);
+}
+
+static void test_panoramic_motion(void) {
+    char line[1024], path[256], log[2048];
+    snprintf(path, sizeof(path), "%s/blue@32x9.mp4", root);
+    char *clip[] = {"ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=lime:s=128x36:r=30:d=3",
+                    "-c:v", "libx264", "-threads", "1", "-pix_fmt", "yuv420p", path, NULL};
+    CHECK(owe_spawn_capture("ffmpeg", clip, log, sizeof(log), 10000) == 0);
+    snprintf(line, sizeof(line), "{\"cmd\":\"load\",\"path\":\"%s/blue.mp4\",\"panorama\":\"%s\","
+             "\"kind\":\"video\"}", root, path);
+    command(line);
+    await_video();
+    verify(samples[0][2] > 240 && samples[1][2] > 240 && !owe_mpv_secondary(app.mpv),
+           "ordinary monitors share only the original clip when a panorama exists");
+
+    /* Resize the viewport within the existing pbuffer, then bring the other
+     * output across. A change of shape does not require reselecting the theme. */
+    outputs[1].height = 27;
+    wl.geometry_changed = true;
+    int64_t deadline = now_ms() + 5000;
+    while (samples[1][1] < 240 && now_ms() < deadline) tick();
+    verify(samples[0][2] > 240 && samples[1][1] > 240,
+           "a resized 32:9 screen gets its own loop without changing the standard screen");
+    command("{\"cmd\":\"pause\"}");
+    verify(owe_mpv_is_paused(app.mpv) && owe_mpv_is_paused(owe_mpv_secondary(app.mpv)),
+           "pause stops both shapes");
+    command("{\"cmd\":\"resume\"}");
+    outputs[0].height = 36;
+    wl.geometry_changed = true;
+    tick();
+    await_video();
+    printf("Wide outputs: %u,%u,%u / %u,%u,%u, at %.3fs\n",
+           samples[0][0], samples[0][1], samples[0][2],
+           samples[1][0], samples[1][1], samples[1][2], owe_mpv_time_pos(app.mpv));
+    verify(samples[0][1] > 240 && samples[1][1] > 240 && !owe_mpv_secondary(app.mpv),
+           "two panoramic screens share one decoder");
+
+    /* A missing file and a readable but incorrect clip must fall back, even
+     * on an all-wide desktop where no ordinary decoder was playing. */
+    for (int i = 0; i < 3; i++) {
+        const char *bad = i == 0 ? "absent.mp4" : i == 1 ? "red.png" : "blue.mp4";
+        snprintf(line, sizeof(line), "{\"cmd\":\"load\",\"kind\":\"video\",\"path\":\"%s/blue.mp4\","
+                 "\"panorama\":\"%s/%s\"}", root, root, bad);
+        command(line);
+        await_video();
+        printf("Original after %s: %u,%u,%u / %u,%u,%u\n", bad,
+               samples[0][0], samples[0][1], samples[0][2],
+               samples[1][0], samples[1][1], samples[1][2]);
+        verify(owe_mpv_ready(app.mpv) && samples[0][2] > 240 && samples[1][2] > 240 &&
+               !owe_mpv_is_panorama(app.mpv), "an unusable panorama leaves the original playing");
+    }
+
+    outputs[0].height = 72;
+    wl.geometry_changed = true;
+    snprintf(line, sizeof(line), "{\"cmd\":\"load\",\"kind\":\"video\",\"path\":\"%s/blue.mp4\","
+             "\"panorama\":\"%s\",\"prepare\":true,\"mute\":true}", root, path);
+    uint64_t before = outputs[1].swaps;
+    command(line);
+    await_video();
+    verify(owe_mpv_ready(app.mpv) && outputs[1].swaps == before, "both intros prepare offscreen");
+    command("{\"cmd\":\"intro-hold\"}");
+    run_ms(100);
+    verify(samples[0][2] > 240 && samples[1][1] > 240 && owe_mpv_is_paused(app.mpv) &&
+           owe_mpv_is_paused(owe_mpv_secondary(app.mpv)), "login holds both first frames");
+    command("{\"cmd\":\"intro-start\"}");
+    await_position(0.1);
+    verify(owe_mpv_time_pos(owe_mpv_secondary(app.mpv)) > 0, "the panoramic intro advances with the original");
+    await_eof();
+    snprintf(line, sizeof(line), "{\"cmd\":\"intro-finish\",\"path\":\"%s/red.png\",\"ms\":100}", root);
+    command(line);
+    run_ms(300);
+    verify(owe_mpv_eof(app.mpv) && owe_still_fade_done(app.transition) &&
+           samples[0][0] > 240 && samples[1][1] > 240,
+           "the panoramic final frame stays in place through the canonical still handoff");
+    command("{\"cmd\":\"park\"}");
+    verify(!owe_mpv_secondary(app.mpv), "parking releases the second decoder");
+    outputs[1].height = 72;
+    wl.geometry_changed = true;
 }
 
 int main(void) {
@@ -736,6 +814,8 @@ int main(void) {
             command("{\"cmd\":\"park\"}");
         }
     }
+
+    test_panoramic_motion();
 
     /* A fading still lets the compositor blend it. After the fade, the still
      * has no transparent pixel, so each output marks its surface opaque. */
