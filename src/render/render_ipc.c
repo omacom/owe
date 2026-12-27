@@ -369,7 +369,7 @@ static void handle_command(void *context, struct owe_ipc_client *c, const char *
         int max_w = 0, max_h = 0, vw = 0, vh = 0, w = 0, h = 0;
         if (app && !app->preparing && !app->feeding && owe_mpv_ready(app->mpv) &&
             !owe_still_has_image(app->still) && !owe_still_has_image(app->transition) &&
-            owe_json_path(vpath) && path[0] == '/') {
+            owe_json_path(vpath) && path[0] == '/' && owe_mpv_await_frame(app->mpv) == 0) {
             owe_wayland_outputs_max_size(app->wl, &max_w, &max_h);
             owe_mpv_video_size(app->mpv, &vw, &vh);
             owe_snapshot_size(vw, vh, max_w, max_h, &w, &h);

@@ -22,7 +22,8 @@ Each state is sampled three times for five seconds by default. Set
 `OWE_BENCH_RUNS` and `OWE_BENCH_SECONDS` to change these durations. The summary
 reports median CPU and maximum sampled RSS. Playback state is verified before,
 during and after each sample; a process restart, media change, failed load or
-advancing paused video aborts the run. Locked sessions require a separate feed
+advancing paused video aborts the run. A loop releases its decoder after five
+seconds paused, which the default first paused sample does not reach. Locked sessions require a separate feed
 benchmark. The initial manual pause, idle pause, animation override and any
 changed background are restored on normal exit, failure, SIGINT or SIGTERM.
 

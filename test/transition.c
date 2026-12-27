@@ -103,6 +103,8 @@ static int init_display(void) {
         out->height = 72;
         out->buffer_w = out->width;
         out->buffer_h = out->height;
+        out->egl_w = out->width;
+        out->egl_h = out->height;
         out->scale = 1;
         out->configured = out->frame_ready = out->frame_pending = 1;
         out->owner = &wl;
@@ -277,6 +279,145 @@ static void make_media(void) {
     char *mp4[] = {"ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=blue:s=128x72:r=30:d=3",
                    "-c:v", "libx264", "-threads", "1", "-pix_fmt", "yuv420p", path, NULL};
     CHECK(owe_spawn_capture("ffmpeg", mp4, log, sizeof(log), 10000) == 0);
+}
+
+/* Do what the main loop does for a loop that has been paused for ms. */
+static int paused_for(int ms) {
+    app.mpv->paused_ms = owe_ipc_now_ms() - ms;
+    return owe_mpv_release_wait(app.mpv);
+}
+
+static bool track_selected(void) {
+    char *vid = mpv_get_property_string(app.mpv->handle, "vid");
+    bool selected = vid && strcmp(vid, "no") != 0;
+    mpv_free(vid);
+    return selected;
+}
+
+/* Choose a track, like `vid` in OWE_MPV_OPTIONS. */
+static void choose_track(const char *value) {
+    CHECK(mpv_set_property_string(app.mpv->handle, "vid", value) == 0);
+    note_track_choice(app.mpv);
+}
+
+static bool shows_blue(int i) { return samples[i][2] > 240 && samples[i][0] < 10; }
+
+static void verify_released_decoder(void) {
+    char line[1024], path[256];
+    snprintf(line, sizeof(line), "{\"cmd\":\"load\",\"path\":\"%s/blue.mp4\",\"kind\":\"video\"}", root);
+    command("{\"cmd\":\"fade\",\"ms\":0}");
+    command(line);
+    await_video();
+    await_position(0.3);
+    verify(owe_mpv_release_wait(app.mpv) == -1, "a playing loop never releases its decoder");
+    command("{\"cmd\":\"pause\"}");
+    run_ms(100);
+    int left = paused_for(1000);
+    verify(left > 3000 && left <= 4000 && owe_mpv_decoder_held(app.mpv),
+           "a loop paused for a moment keeps its decoder and reports the time left");
+
+    double pos = owe_mpv_time_pos(app.mpv);
+    uint64_t swaps[2] = { outputs[0].swaps, outputs[1].swaps };
+    verify(paused_for(5000) == -1 && !owe_mpv_decoder_held(app.mpv), "a loop paused for 5 s releases its decoder");
+    run_ms(300);
+    int vw = 0, vh = 0;
+    verify(!track_selected() && owe_mpv_ready(app.mpv) && owe_mpv_has_video(app.mpv) && !owe_mpv_eof(app.mpv) &&
+           !*owe_mpv_error(app.mpv) && owe_mpv_video_size(app.mpv, &vw, &vh) == 0 && vw == 128 && vh == 72 &&
+           owe_mpv_time_pos(app.mpv) == pos,
+           "a released loop still reports its frame, size and position");
+    owe_app_request_render();
+    run_ms(100);
+    verify(outputs[0].swaps == swaps[0] && outputs[1].swaps == swaps[1] && !track_selected() &&
+           !owe_wayland_has_pending_retry(&wl) && shows_blue(0) && shows_blue(1),
+           "a redraw leaves the last frame on screen and the decoder released");
+
+    command("{\"cmd\":\"resume\"}");
+    await_position(pos + 0.2);
+    verify(track_selected() && owe_mpv_decoder_held(app.mpv) && owe_mpv_time_pos(app.mpv) > pos + 0.2 &&
+           owe_mpv_time_pos(app.mpv) < pos + 1.5 && outputs[0].swaps > swaps[0] && outputs[1].swaps > swaps[1] &&
+           shows_blue(0) && shows_blue(1),
+           "resume plays on from where the loop was paused");
+
+    /* Resumed before mpv has closed the decoder, nothing black is shown. */
+    int black = 0;
+    for (int i = 0; i < 20; i++) {
+        command("{\"cmd\":\"pause\"}");
+        run_ms(20);
+        paused_for(5000);
+        command("{\"cmd\":\"resume\"}");
+        int64_t until = now_ms() + 3000;
+        while (!owe_mpv_decoder_held(app.mpv) && now_ms() < until) {
+            tick();
+            if (!shows_blue(0) || !shows_blue(1)) black++;
+        }
+        for (int j = 0; j < 4; j++) {
+            tick();
+            if (!shows_blue(0) || !shows_blue(1)) black++;
+        }
+    }
+    verify(black == 0 && owe_mpv_decoder_held(app.mpv), "a resume at the moment of the release shows no black frame");
+
+    choose_track("1");
+    command("{\"cmd\":\"pause\"}");
+    run_ms(50);
+    verify(paused_for(60000) == -1 && owe_mpv_decoder_held(app.mpv) && track_selected(),
+           "a loop whose track was chosen keeps its decoder");
+    choose_track("auto");
+    command("{\"cmd\":\"resume\"}");
+    run_ms(100);
+
+    /* The second output misses the last frames, like one that is off. */
+    outputs[1].skip_render = 1;
+    run_ms(200);
+    command("{\"cmd\":\"pause\"}");
+    run_ms(100);
+    paused_for(5000);
+    run_ms(200);
+    swaps[1] = outputs[1].swaps;
+    outputs[1].skip_render = 0;
+    owe_app_request_render();
+    int64_t deadline = now_ms() + 5000;
+    while (outputs[1].swaps == swaps[1] && now_ms() < deadline) tick();
+    run_ms(100);
+    verify(outputs[1].swaps > swaps[1] && shows_blue(1) && owe_mpv_is_paused(app.mpv) &&
+           outputs[1].video_frame == owe_mpv_frame_serial(app.mpv) && owe_mpv_decoder_held(app.mpv),
+           "an output that missed the last frame gets it, still paused");
+    left = owe_mpv_release_wait(app.mpv);
+    verify(left > 3000 && left <= 5000, "the decoder is released again after another 5 s");
+
+    paused_for(5000);
+    run_ms(200);
+    snprintf(path, sizeof(path), "%s/released.ppm", root);
+    snprintf(line, sizeof(line), "{\"cmd\":\"snapshot\",\"path\":\"%s\"}", path);
+    bool released = !track_selected();
+    command(line);
+    char magic[3] = "";
+    int w = 0, h = 0, max = 0;
+    unsigned char pixel[3] = { 0 };
+    FILE *file = fopen(path, "rb");
+    CHECK(file && fscanf(file, "%2s %d %d %d", magic, &w, &h, &max) == 4);
+    CHECK(fgetc(file) == '\n' && fread(pixel, 1, 3, file) == 3);
+    fclose(file);
+    unlink(path);
+    verify(released && w == 128 && h == 72 && pixel[2] > 240 && pixel[0] < 10,
+           "a snapshot of a released loop contains its frame");
+
+    paused_for(5000);
+    run_ms(100);
+    snprintf(line, sizeof(line), "{\"cmd\":\"load\",\"path\":\"%s/blue.mp4\",\"kind\":\"video\"}", root);
+    command(line);
+    command("{\"cmd\":\"resume\"}");
+    await_video();
+    await_position(0.2);
+    verify(track_selected() && owe_mpv_ready(app.mpv) && owe_mpv_time_pos(app.mpv) > 0.2,
+           "a video loaded over a released loop plays");
+
+    snprintf(line, sizeof(line), "{\"cmd\":\"load\",\"path\":\"%s/blue.mp4\",\"kind\":\"video\",\"prepare\":true,\"mute\":true}", root);
+    command(line);
+    await_video();
+    verify(owe_mpv_is_paused(app.mpv) && paused_for(60000) == -1 && owe_mpv_decoder_held(app.mpv),
+           "a prepared intro keeps its decoder however long it waits");
+    command("{\"cmd\":\"park\"}");
 }
 
 int main(void) {
@@ -710,6 +851,8 @@ int main(void) {
     run_ms(100);
     verify(!owe_mpv_has_video(app.mpv) && !owe_still_has_image(app.still) && outputs[0].swaps == swaps,
            "parking unloads decoded media without presenting black");
+
+    verify_released_decoder();
 
     /* A 90-degree rotated landscape clip (128x72 coded) must snapshot at its
      * post-rotation portrait dimensions (72x128) on mixed-orientation outputs. */

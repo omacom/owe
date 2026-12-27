@@ -1,12 +1,18 @@
 #include "mpv.h"
 
+#include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
 #include <math.h>
+#include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+
+#ifdef __GLIBC__
+#include <malloc.h>
+#endif
 
 #include <epoxy/gl.h>
 #include <libavformat/avformat.h>
@@ -16,6 +22,7 @@
 #include <mpv/render.h>
 #include <mpv/render_gl.h>
 
+#include "common_ipc.h"
 #include "egl.h"
 #include "log.h"
 #include "render.h"
@@ -45,6 +52,14 @@ struct owe_mpv {
     /* The core sends these values as property events. A synchronous read on
      * the render thread can wait 200 ms while the core waits for this thread. */
     char hwdec_current[64];
+    /* The decoder of a loop that stays paused is released; see
+     * owe_mpv_release_wait. */
+    bool looping;
+    bool track_chosen; /* `vid` was set, so it may not fit every file */
+    enum { DECODER_HELD, DECODER_RELEASED, DECODER_REQUESTED, DECODER_RETURNING } decoder;
+    int64_t paused_ms;
+    double released_pos;
+    uint64_t frame_serial;
     bool eof;
     char error[256];
     int wakeup_pipe[2];
@@ -261,6 +276,12 @@ static void check_fence_leak(struct owe_mpv *m) {
     mpv_free(version);
 }
 
+static void note_track_choice(struct owe_mpv *m) {
+    char *track = mpv_get_property_string(m->handle, "options/vid");
+    m->track_chosen = track && strcmp(track, "auto") != 0;
+    mpv_free(track);
+}
+
 struct owe_mpv *owe_mpv_new(struct owe_wayland *wl) {
     struct owe_mpv *m;
     mpv_render_param rparams[4];
@@ -387,6 +408,7 @@ struct owe_mpv *owe_mpv_new(struct owe_wayland *wl) {
         free(m);
         return NULL;
     }
+    note_track_choice(m);
     mpv_render_context_set_update_callback(m->ctx, on_render_update, m);
     mpv_set_wakeup_callback(m->handle, on_mpv_wakeup, m);
     mpv_observe_property(m->handle, 1, "eof-reached", MPV_FORMAT_FLAG);
@@ -527,6 +549,53 @@ static char *loop_edl(const char *path, int *copies) {
     return edl;
 }
 
+#define RELEASE_AFTER_MS 5000
+#define RESTORE_TIMEOUT_MS 3000
+enum { RELEASE_REQUEST = 1, RESTORE_REQUEST };
+
+/* mpv uninitializes and opens the video chain on its own thread, which can
+ * wait for this one, so neither request waits for the other thread. */
+static int set_video_track(struct owe_mpv *m, const char *value, uint64_t request) {
+    return mpv_set_property_async(m->handle, request, "vid", MPV_FORMAT_STRING, &value);
+}
+
+void owe_mpv_restore_decoder(struct owe_mpv *m) {
+    if (!m || m->decoder != DECODER_RELEASED ||
+        set_video_track(m, "auto", RESTORE_REQUEST) < 0) {
+        return;
+    }
+    m->decoder = DECODER_REQUESTED;
+    m->has_frame = false;
+    m->paused_ms = owe_ipc_now_ms();
+}
+
+bool owe_mpv_decoder_held(struct owe_mpv *m) {
+    return !m || m->decoder == DECODER_HELD;
+}
+
+/* A paused loop keeps its decoder, its surfaces and its packets for as long as
+ * it is paused, which can be the whole time that a window is fullscreen. After
+ * a few seconds they go: the last frame is in the output's own buffer. Returns
+ * the milliseconds left until then, or -1 when there is nothing to release.
+ * With a track chosen in OWE_MPV_OPTIONS nothing is: setting it again fails on
+ * a file without that track, and mpv then forgets the choice. */
+int owe_mpv_release_wait(struct owe_mpv *m) {
+    int64_t left;
+    if (!m || !m->paused || !m->pause_known || !m->looping || !m->has_video || !m->ready ||
+        !m->has_frame || m->track_chosen || m->decoder != DECODER_HELD) {
+        return -1;
+    }
+    left = m->paused_ms + RELEASE_AFTER_MS - owe_ipc_now_ms();
+    if (left > 0) return (int)left;
+    m->released_pos = owe_mpv_time_pos(m);
+    if (set_video_track(m, "no", RELEASE_REQUEST) < 0) {
+        m->paused_ms = owe_ipc_now_ms();
+        return RELEASE_AFTER_MS;
+    }
+    m->decoder = DECODER_RELEASED;
+    return -1;
+}
+
 int owe_mpv_load(struct owe_mpv *m, const char *path, bool loop) {
     char *edl = NULL;
     int copies = 1;
@@ -539,6 +608,9 @@ int owe_mpv_load(struct owe_mpv *m, const char *path, bool loop) {
     if (loop && (length = loop_copy_length(path)) > 0 && (edl = loop_edl(path, &copies))) {
         cmd[1] = edl;
     }
+    owe_mpv_restore_decoder(m);
+    m->decoder = DECODER_HELD;
+    m->looping = loop;
     mpv_set_property_string(m->handle, "loop-file", loop ? "inf" : "no");
     rc = mpv_command(m->handle, cmd);
     free(edl);
@@ -567,6 +639,8 @@ void owe_mpv_stop(struct owe_mpv *m) {
         return;
     }
     mpv_command(m->handle, cmd);
+    owe_mpv_restore_decoder(m);
+    m->decoder = DECODER_HELD;
     m->has_video = false;
     m->path[0] = '\0';
     m->repeats = 1;
@@ -584,6 +658,11 @@ void owe_mpv_set_paused(struct owe_mpv *m, bool paused) {
         return;
     }
     v = paused ? 1 : 0;
+    if (paused) {
+        m->paused_ms = owe_ipc_now_ms();
+    } else {
+        owe_mpv_restore_decoder(m);
+    }
     if (mpv_set_property(m->handle, "pause", MPV_FORMAT_FLAG, &v) < 0) {
         m->pause_known = false;
         return;
@@ -646,6 +725,18 @@ int owe_mpv_fd(struct owe_mpv *m) {
     return m ? m->wakeup_pipe[0] : -1;
 }
 
+/* mpv's renderer lets go of the last picture, which holds a decoder surface,
+ * when it draws without one. Nobody sees this frame. */
+static void finish_release(struct owe_mpv *m) {
+    bool ready = m->ready;
+    if (owe_mpv_prepare_frame(m, 16, 16) == 0) owe_mpv_report_swap(m);
+    m->ready = ready;
+#ifdef __GLIBC__
+    malloc_trim(0);
+#endif
+    OWE_INFO("Paused loop released its decoder");
+}
+
 bool owe_mpv_process_updates(struct owe_mpv *m) {
     char buf[128];
     uint64_t flags;
@@ -668,8 +759,25 @@ bool owe_mpv_process_updates(struct owe_mpv *m) {
             m->error[0] = '\0';
         } else if (event->event_id == MPV_EVENT_FILE_LOADED) {
             m->file_loaded = true;
+        } else if (event->event_id == MPV_EVENT_SET_PROPERTY_REPLY) {
+            /* Until the track is back, a frame can still be one of the video
+             * chain that is being closed, which draws black. */
+            if (event->reply_userdata == RESTORE_REQUEST && m->decoder == DECODER_REQUESTED) {
+                m->decoder = DECODER_RETURNING;
+            } else if (event->reply_userdata == RELEASE_REQUEST && m->decoder == DECODER_RELEASED) {
+                if (event->error >= 0) {
+                    finish_release(m);
+                } else {
+                    m->decoder = DECODER_HELD;
+                    m->paused_ms = owe_ipc_now_ms();
+                }
+            }
         } else if (event->event_id == MPV_EVENT_PROPERTY_CHANGE) {
             mpv_event_property *property = event->data;
+            /* Without its track a video has no size, and what mpv said before
+             * is still true of the frame on screen. */
+            if (m->decoder == DECODER_RELEASED ||
+                (m->decoder != DECODER_HELD && property && property->format == MPV_FORMAT_NONE)) continue;
             if (property && property->format == MPV_FORMAT_FLAG && property->data &&
                 strcmp(property->name, "eof-reached") == 0) {
                 m->eof = *(int *)property->data != 0;
@@ -706,12 +814,24 @@ bool owe_mpv_process_updates(struct owe_mpv *m) {
     }
     owe_egl_make_current(owe_app_get()->egl);
     flags = mpv_render_context_update(m->ctx);
-    if ((flags & MPV_RENDER_UPDATE_FRAME) && m->file_loaded) m->has_frame = true;
+    if (m->decoder == DECODER_RELEASED || m->decoder == DECODER_REQUESTED) return false;
+    if ((flags & MPV_RENDER_UPDATE_FRAME) && m->file_loaded) {
+        m->has_frame = true;
+        m->decoder = DECODER_HELD;
+    }
     /* A frame drawn before mpv reported the video's size does not count as
      * ready. A paused video sends no further frame, so its size arriving
      * draws it again. */
-    return (flags & MPV_RENDER_UPDATE_FRAME) != 0 ||
-           (resized && m->has_frame && !m->ready && owe_mpv_video_size(m, NULL, NULL) == 0);
+    if ((flags & MPV_RENDER_UPDATE_FRAME) == 0 &&
+        !(resized && m->has_frame && !m->ready && owe_mpv_video_size(m, NULL, NULL) == 0)) {
+        return false;
+    }
+    m->frame_serial++;
+    return true;
+}
+
+uint64_t owe_mpv_frame_serial(struct owe_mpv *m) {
+    return m ? m->frame_serial : 0;
 }
 
 bool owe_mpv_has_frame(struct owe_mpv *m) {
@@ -880,11 +1000,27 @@ int owe_mpv_snapshot(struct owe_mpv *m, const char *path, int w, int h) {
     return rc;
 }
 
+/* Bring a released decoder back and wait for its frame, for a snapshot. */
+int owe_mpv_await_frame(struct owe_mpv *m) {
+    int64_t deadline = owe_ipc_now_ms() + RESTORE_TIMEOUT_MS;
+    if (!m) return -1;
+    owe_mpv_restore_decoder(m);
+    while (m->has_video && m->decoder != DECODER_HELD) {
+        struct pollfd pfd = { .fd = m->wakeup_pipe[0], .events = POLLIN };
+        int64_t left = deadline - owe_ipc_now_ms();
+        if (left <= 0 || m->decoder == DECODER_RELEASED) return -1;
+        if (poll(&pfd, 1, (int)left) < 0 && errno != EINTR) return -1;
+        if (owe_mpv_process_updates(m)) owe_app_request_render();
+    }
+    return m->has_video ? 0 : -1;
+}
+
 /* A property read waits for the mpv core. Until the first frame is drawn the
  * core can wait for the render thread, and this read then stalls both for
  * 200 ms. No position exists before that frame. */
 double owe_mpv_time_pos(struct owe_mpv *m) {
     double pos = -1.0;
+    if (m && m->decoder != DECODER_HELD) return m->released_pos;
     if (m && m->handle && m->ready) {
         mpv_get_property(m->handle, "time-pos", MPV_FORMAT_DOUBLE, &pos);
         /* A loop plays as copies of the file: report the position within
