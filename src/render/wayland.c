@@ -53,6 +53,42 @@ void owe_output_buffer_size(const owe_output_t *out, int *w, int *h) {
     }
 }
 
+/* A video with fewer pixels than the output needs no larger buffer: the part
+ * that a cover crop shows, at the video's own size, is all the detail there is.
+ * The viewport has the compositor scale it, which it does once per frame it
+ * composes, instead of mpv drawing the scaled frame and the compositor reading
+ * it back at full size. One side is exactly the video's, so mpv does not
+ * resample. Returns false when the output's own size is the one to use. */
+bool owe_source_buffer_size(int out_w, int out_h, int video_w, int video_h, int *w, int *h) {
+    int64_t crop_w = video_w;
+    int64_t crop_h = video_h;
+    if (out_w <= 0 || out_h <= 0 || video_w <= 0 || video_h <= 0) return false;
+    if ((int64_t)video_w * out_h > (int64_t)video_h * out_w) {
+        crop_w = ((int64_t)video_h * out_w / out_h) & ~INT64_C(1);
+    } else {
+        crop_h = ((int64_t)video_w * out_h / out_w) & ~INT64_C(1);
+    }
+    /* Close to the output's size there is little to save. */
+    if (crop_w < 16 || crop_h < 16 || crop_w * 100 > (int64_t)out_w * 95) return false;
+    *w = (int)crop_w;
+    *h = (int)crop_h;
+    return true;
+}
+
+/* The size of the buffer that the next frame is drawn into. Stills, and a
+ * video with a still over it, keep the output's size. */
+void owe_output_draw_size(const owe_output_t *out, int *w, int *h) {
+    owe_app_t *app = owe_app_get();
+    int video_w = 0;
+    int video_h = 0;
+    owe_output_buffer_size(out, w, h);
+    if (out->fractional && out->viewport && app && owe_mpv_has_video(app->mpv) &&
+        !owe_still_has_image(app->still) && !owe_still_has_image(app->transition) &&
+        owe_mpv_video_size(app->mpv, &video_w, &video_h) == 0) {
+        owe_source_buffer_size(*w, *h, video_w, video_h, w, h);
+    }
+}
+
 static void output_update_size(owe_output_t *out) {
     owe_output_buffer_size(out, &out->buffer_w, &out->buffer_h);
     if (out->fractional && out->viewport && out->width > 0 && out->height > 0) {
@@ -760,7 +796,8 @@ void owe_wayland_render_pending(struct owe_wayland *wl) {
                 owe_still_has_image(app->transition)) {
                 owe_still_render_opaque(app->transition, out);
                 opaque = owe_still_opaque(app->transition);
-            } else if (want_video && !owe_mpv_has_frame(app->mpv)) {
+            } else if (owe_mpv_has_video(app->mpv) && !owe_mpv_has_frame(app->mpv) &&
+                       (want_video || !owe_still_has_image(app->still))) {
                 /* Until mpv has decoded a frame, drawing the video renders
                  * black. Hold the outgoing still, or leave the surface as it
                  * is: a new one stays unmapped over the shell's still. */

@@ -325,7 +325,7 @@ int owe_egl_prepare_output(struct owe_egl *egl, struct owe_output *out) {
     }
     /* Resize the window before making the surface current when output size or
      * scale changes after initial creation. */
-    owe_output_buffer_size(out, &w, &h);
+    owe_output_draw_size(out, &w, &h);
     if (out->egl_window && w > 0 && h > 0 && (out->egl_w != w || out->egl_h != h)) {
         wl_egl_window_resize((struct wl_egl_window *)out->egl_window, w, h, 0, 0);
         out->egl_w = w;
@@ -450,7 +450,7 @@ void owe_egl_draw_texture(struct owe_egl *egl, struct owe_output *out, unsigned 
     if (owe_egl_prepare_output(egl, out) != 0) {
         return;
     }
-    owe_output_buffer_size(out, &out_w, &out_h);
+    owe_output_draw_size(out, &out_w, &out_h);
     if (tex_w > 0 && tex_h > 0 && out_w > 0 && out_h > 0) {
         src_aspect = (float)tex_w / (float)tex_h;
         dst_aspect = (float)out_w / (float)out_h;
@@ -505,7 +505,7 @@ void owe_egl_draw_texture_overlay(struct owe_egl *egl, struct owe_output *out, u
     if (owe_egl_prepare_output(egl, out) != 0) {
         return;
     }
-    owe_output_buffer_size(out, &out_w, &out_h);
+    owe_output_draw_size(out, &out_w, &out_h);
     if (tex_w > 0 && tex_h > 0 && out_w > 0 && out_h > 0) {
         src_aspect = (float)tex_w / (float)tex_h;
         dst_aspect = (float)out_w / (float)out_h;
