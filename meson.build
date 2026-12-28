@@ -34,6 +34,7 @@ layer_shell_xml = files('protocols/wlr-layer-shell-unstable-v1.xml')
 xdg_shell_xml = files('protocols/xdg-shell.xml')
 viewporter_xml = files('protocols/viewporter.xml')
 fractional_scale_xml = files('protocols/fractional-scale-v1.xml')
+color_management_xml = files('protocols/color-management-v1.xml')
 
 xdg_shell_c = custom_target('xdg-shell-code',
   input : xdg_shell_xml,
@@ -58,6 +59,16 @@ fractional_scale_client_h = custom_target('fractional-scale-client-header',
 fractional_scale_c = custom_target('fractional-scale-code',
   input : fractional_scale_xml,
   output : 'fractional-scale-v1-protocol.c',
+  command : [wayland_scanner, 'private-code', '@INPUT@', '@OUTPUT@'])
+
+color_management_client_h = custom_target('color-management-client-header',
+  input : color_management_xml,
+  output : 'color-management-v1-client-protocol.h',
+  command : [wayland_scanner, 'client-header', '@INPUT@', '@OUTPUT@'])
+
+color_management_c = custom_target('color-management-code',
+  input : color_management_xml,
+  output : 'color-management-v1-protocol.c',
   command : [wayland_scanner, 'private-code', '@INPUT@', '@OUTPUT@'])
 
 layer_shell_client_h = custom_target('layer-shell-client-header',

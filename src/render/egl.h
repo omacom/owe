@@ -1,5 +1,6 @@
 #pragma once
 
+#include <stdbool.h>
 #include <stdint.h>
 
 struct owe_egl;
@@ -15,6 +16,11 @@ void *owe_egl_context(struct owe_egl *egl);
 void *owe_egl_config(struct owe_egl *egl);
 
 void *owe_egl_create_window_surface(struct owe_egl *egl, void *egl_window);
+/* Surfaces for HDR video can be made. */
+bool owe_egl_hdr(struct owe_egl *egl);
+/* Give the output a surface for HDR video, or for everything else. Returns
+ * false when the output has another kind of surface or none. */
+bool owe_egl_set_output_hdr(struct owe_egl *egl, struct owe_output *out, bool hdr);
 void owe_egl_destroy_output(struct owe_egl *egl, struct owe_output *out);
 
 int owe_egl_prepare_output(struct owe_egl *egl, struct owe_output *out);

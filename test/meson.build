@@ -39,9 +39,9 @@ egl_context_test = executable('owe-egl-context-test',
 test('egl-context', egl_context_test, env : ['LIBGL_ALWAYS_SOFTWARE=1'])
 
 wayland_lifecycle_test = executable('owe-wayland-lifecycle-test',
-  files('wayland_lifecycle.c', '../src/common/log.c') +
+  files('wayland_lifecycle.c', '../src/render/color.c', '../src/common/log.c') +
     [layer_shell_client_h, layer_shell_c, xdg_shell_c, viewporter_client_h, viewporter_c,
-     fractional_scale_client_h, fractional_scale_c],
+     fractional_scale_client_h, fractional_scale_c, color_management_client_h, color_management_c],
   include_directories : [common_inc, yyjson_inc, include_directories('..', '../src/render')],
   dependencies : [wayland_client, wayland_egl],
   c_args : ['-ffunction-sections', '-fdata-sections'],
@@ -104,10 +104,10 @@ render_feed_test = executable('owe-render-feed-test',
 test('render-feed', render_feed_test)
 
 transition_test = executable('owe-transition-test',
-  files('transition.c', '../src/render/still.c',
+  files('transition.c', '../src/render/still.c', '../src/render/color.c',
     '../src/render/render_ipc.c', '../src/render/feed.c') + common_sources + yyjson_sources +
     [layer_shell_client_h, layer_shell_c, xdg_shell_c, viewporter_client_h, viewporter_c,
-     fractional_scale_client_h, fractional_scale_c],
+     fractional_scale_client_h, fractional_scale_c, color_management_client_h, color_management_c],
   include_directories : [common_inc, yyjson_inc, include_directories('..', '../src/render')],
   dependencies : [egl_dep, epoxy_dep, wayland_client, wayland_egl, mpv_dep,
                   avformat_dep, avcodec_dep, avutil_dep, swscale_dep, threads_dep, m_dep],
