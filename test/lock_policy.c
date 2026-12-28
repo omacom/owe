@@ -1046,6 +1046,37 @@ int main(void) {
         CHECK(renderer.stops == stops + 1);
     }
 
+    /* Finishing an intro after the parked renderer's warm deadline expired
+     * clears renderer_warm_until_ms so the shell handoff keeps the renderer
+     * alive while the shell recreates its background surface (#92). */
+    {
+        int stops = renderer.stops;
+        strcpy(g_app.source_path, "/still.png");
+        strcpy(g_app.source_kind, "still");
+        g_app.loaded_path[0] = '\0';
+        g_app.loaded_kind[0] = '\0';
+        g_app.handoff_pending = false;
+        g_app.engine = OWE_ENGINE_RENDERER;
+        g_app.shell_enabled = 0;
+        g_app.shell_retry_at_ms = 0;
+        g_app.shell_stop_at_ms = 0;
+        g_app.shell_fallback = false;
+        g_app.shell_verify_left = 0;
+        g_app.login_intro_until_ms = 0;
+        g_app.intro_active = 1;
+        g_app.intro_phase = OWE_INTRO_FINISHING;
+        g_app.renderer_warm_until_ms = monotonic_ms() - 1;
+        renderer.down = false;
+        strcpy(supervisor_reply, "{\"status\":\"ok\"}");
+        intro_finish(NULL);
+        CHECK(!g_app.intro_active && g_app.engine == OWE_ENGINE_SHELL && g_app.shell_enabled == 1);
+        CHECK(g_app.renderer_warm_until_ms == 0);
+        CHECK(g_app.shell_stop_at_ms > monotonic_ms());
+        process_shell_handoff();
+        CHECK(renderer.stops == stops);
+        g_app.shell_stop_at_ms = 0;
+    }
+
     /* A warm request whose renderer needed longer than the start wait. When
      * its socket appears, the shell still keeps the still, so the renderer
      * gets a warm time and stops when the session locks. */
