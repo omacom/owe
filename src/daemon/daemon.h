@@ -40,6 +40,13 @@ typedef struct owed_file_id {
     struct timespec ctime;
 } owed_file_id_t;
 
+enum owed_job_kind {
+    OWE_JOB_NONE = 0,
+    OWE_JOB_GIF = 1,
+    OWE_JOB_POSTER = 2,
+    OWE_JOB_VIDEO = 3,
+};
+
 typedef struct owed_app {
     owe_config_t config;
     struct owed_watch *watch;
@@ -112,7 +119,17 @@ typedef struct owed_app {
     int64_t media_deadline_ms;
 
     owed_async_job_t *job;
-    bool job_is_poster;
+    int job_kind;
+    int job_cap_w;
+    int job_cap_h;
+    int job_crf;
+    unsigned long job_generation;
+    int render_max_w;
+    int render_max_h;
+    bool render_size_probed;
+    char video_checked_path[4096];
+    int video_checked_w;
+    int video_checked_h;
     char fail_path[4096];
     char poster_fail_path[4096];
     int render_paused; /* -1 unknown, 0 playing, 1 paused */
@@ -147,6 +164,7 @@ owed_app_t *owed_app_get(void);
 void owed_app_on_background_changed(const char *resolved_path);
 bool owed_app_background_is_current(const char *resolved_path);
 void owed_app_on_policy_changed(void);
+void owed_app_on_config_reloaded(void);
 void owed_app_on_job_done(void);
 void owed_app_on_renderer_restarted(void);
 void owed_app_apply_policy(void);
