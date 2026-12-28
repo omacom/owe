@@ -274,14 +274,18 @@ int main(int argc, char **argv) {
         n += n_ipc_clients;
         int n_feed_clients = owe_feed_pollfds(g_app.feed, &pfds[n]);
         n += n_feed_clients;
+        /* An image over the video is drawn together with it. */
+        int release = owe_still_has_image(g_app.transition) || owe_still_busy(g_app.transition)
+                          ? -1 : owe_mpv_release_wait(g_app.mpv);
         /* If prepare_read dispatched events on both retries, poll non-blocking
          * so signals/IPC run and the next loop draws immediately without sleeping. */
-        rc = poll(pfds, (nfds_t)n,
-                  (wlfd >= 0 && !wl_prepared) ? 0 :
-                  (owe_still_busy(g_app.still) || owe_still_busy(g_app.transition)) ? 200 :
-                  (n_ipc_clients > 0 || n_feed_clients > 0 ||
-                   (!g_app.feeding && !g_app.preparing &&
-                    owe_wayland_has_pending_retry(g_app.wl))) ? 1000 : -1);
+        int timeout = (wlfd >= 0 && !wl_prepared) ? 0 :
+                      (owe_still_busy(g_app.still) || owe_still_busy(g_app.transition)) ? 200 :
+                      (n_ipc_clients > 0 || n_feed_clients > 0 ||
+                       (!g_app.feeding && !g_app.preparing &&
+                        owe_wayland_has_pending_retry(g_app.wl))) ? 1000 : -1;
+        if (release >= 0 && (timeout < 0 || release < timeout)) timeout = release;
+        rc = poll(pfds, (nfds_t)n, timeout);
         if (rc < 0) {
             if (wl_prepared) owe_wayland_cancel_read(g_app.wl);
             if (errno == EINTR) {

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <stdbool.h>
+#include <stdint.h>
 
 struct owe_mpv;
 struct owe_wayland;
@@ -13,6 +14,13 @@ int owe_mpv_load(struct owe_mpv *m, const char *path, bool loop);
 void owe_mpv_stop(struct owe_mpv *m);
 void owe_mpv_set_paused(struct owe_mpv *m, bool paused);
 void owe_mpv_set_muted(struct owe_mpv *m, bool muted);
+/* A loop paused for a few seconds releases its decoder. */
+int owe_mpv_release_wait(struct owe_mpv *m);
+bool owe_mpv_decoder_held(struct owe_mpv *m);
+void owe_mpv_restore_decoder(struct owe_mpv *m);
+int owe_mpv_await_frame(struct owe_mpv *m);
+/* Counts the frames to draw, so an output can tell whether it shows the last. */
+uint64_t owe_mpv_frame_serial(struct owe_mpv *m);
 bool owe_mpv_eof(struct owe_mpv *m);
 
 bool owe_mpv_has_video(struct owe_mpv *m);

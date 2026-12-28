@@ -39,6 +39,7 @@ typedef struct owe_output {
     uint64_t swaps;
     uint64_t intro_swaps; /* since the renderer was last given an intro */
     uint64_t swap_failures;
+    uint64_t video_frame; /* the mpv frame that the output shows, 0 for anything else */
     struct wl_surface *surface;
     struct zwlr_layer_surface_v1 *layer;
     struct wl_egl_window *egl_window;

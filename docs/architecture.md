@@ -84,7 +84,11 @@ The event loop discards a cancelled image when its worker completes.
 
 Pause sets `pause` to `yes`. Decode stops, update callbacks stop,
 and the last frame stays presented. No frame callbacks get requested
-while paused, so the main loop sleeps in `poll`.
+while paused, so the main loop sleeps in `poll`. After five seconds a
+looping video also deselects its track (`vid=no`), which closes the decoder
+and frees its surfaces. The last frame is in each output's own buffer. The
+track comes back on resume, for a snapshot, and for an output that does not
+show the last frame at its current size. Intros keep their decoder.
 
 ## One-shot intros
 

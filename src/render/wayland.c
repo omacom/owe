@@ -480,6 +480,7 @@ static void output_attach_egl(struct owe_wayland *wl, owe_output_t *out) {
         out->egl_h = h;
     } else if (out->egl_w != w || out->egl_h != h) {
         wl_egl_window_resize(out->egl_window, w, h, 0, 0);
+        out->video_frame = 0;
         out->egl_w = w;
         out->egl_h = h;
     }
@@ -749,6 +750,8 @@ void owe_wayland_render_pending(struct owe_wayland *wl) {
             /* mpv writes opaque video frames, and a still that fades over
              * them keeps the alpha at 1. */
             bool opaque = true;
+            int w = 0;
+            int h = 0;
             if (!out->configured || !out->frame_pending || !out->egl_surface) {
                 continue;
             }
@@ -777,6 +780,15 @@ void owe_wayland_render_pending(struct owe_wayland *wl) {
             } else if (app->still && owe_still_has_image(app->still)) {
                 fading = !owe_still_render_output(app->still, out);
                 opaque = !fading && owe_still_opaque(app->still) && !owe_still_fades_out(app->still);
+            } else if (app->mpv && owe_mpv_has_video(app->mpv) && !owe_mpv_decoder_held(app->mpv)) {
+                /* An output that shows the last frame at its size needs nothing.
+                 * A new one, or one that was off, needs the video back. */
+                owe_output_buffer_size(out, &w, &h);
+                if (out->video_frame != owe_mpv_frame_serial(app->mpv) || out->egl_w != w || out->egl_h != h) {
+                    owe_mpv_restore_decoder(app->mpv);
+                    out->frame_pending = 1;
+                }
+                continue;
             } else if (app->mpv && owe_mpv_has_video(app->mpv)) {
                 owe_mpv_render_output(app->mpv, out);
                 video_drawn = true;
@@ -829,6 +841,7 @@ void owe_wayland_render_pending(struct owe_wayland *wl) {
                 continue;
             }
             out->swaps++;
+            out->video_frame = video_drawn && !transition_drawn ? owe_mpv_frame_serial(app->mpv) : 0;
             /* Only a frame that shows the intro on this screen counts: video
              * with no outgoing still left over it, faded out or held. */
             if (video_drawn && (!transition_drawn ||

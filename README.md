@@ -299,7 +299,8 @@ media is silent. Source files remain intact.
   intermediate FBOs. Set `OWE_MPV_OPTIONS="dscale=hermite;correct-downscaling=yes"`
   for multi-pass downscaling.
 - Stills decode once at the size the cover crop needs, upload one texture,
-  and then stop the frame loop. Paused video stops the loop too.
+  and then stop the frame loop. Paused video stops the loop too, and a loop
+  releases its decoder after five seconds, so it takes a moment to move again.
 - Layer surfaces use `wp_fractional_scale_v1` and `wp_viewporter` when the
   compositor offers them. A 1.25 scale output draws 1.25x pixels, not the 2x
   that `wl_output.scale` alone would ask for. Without the protocols the
