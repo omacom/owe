@@ -706,16 +706,33 @@ bool owe_mpv_process_updates(struct owe_mpv *m) {
     }
     owe_egl_make_current(owe_app_get()->egl);
     flags = mpv_render_context_update(m->ctx);
-    if ((flags & MPV_RENDER_UPDATE_FRAME) && m->file_loaded) m->has_frame = true;
-    /* A frame drawn before mpv reported the video's size does not count as
-     * ready. A paused video sends no further frame, so its size arriving
-     * draws it again. */
+    if ((flags & MPV_RENDER_UPDATE_FRAME) && m->file_loaded) {
+        m->has_frame = true;
+        /* mpv tells the video's size once its first frame is taken, or 200 ms
+         * later. Take it without drawing: drawn now, it would need buffers of
+         * the output's size, which some drivers keep for half a minute. The
+         * size arriving draws this same frame. */
+        if (owe_mpv_video_size(m, NULL, NULL) != 0) {
+            int skip = 1;
+            int block = 0;
+            mpv_render_param params[] = {
+                { MPV_RENDER_PARAM_SKIP_RENDERING, &skip },
+                { MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME, &block },
+                { MPV_RENDER_PARAM_INVALID, NULL },
+            };
+            if (mpv_render_context_render(m->ctx, params) >= 0) owe_mpv_report_swap(m);
+        }
+    }
+    /* The size of a video arrives after its first frame, which may have been
+     * drawn at the size of the video before it. A paused video sends no
+     * further frame, so its size arriving draws it again. */
     return (flags & MPV_RENDER_UPDATE_FRAME) != 0 ||
-           (resized && m->has_frame && !m->ready && owe_mpv_video_size(m, NULL, NULL) == 0);
+           (resized && m->has_frame && owe_mpv_video_size(m, NULL, NULL) == 0);
 }
 
+/* A frame for the outputs, which are drawn at the video's size. */
 bool owe_mpv_has_frame(struct owe_mpv *m) {
-    return m && m->has_frame;
+    return m && m->has_frame && owe_mpv_video_size(m, NULL, NULL) == 0;
 }
 
 const char *owe_mpv_error(struct owe_mpv *m) { return m ? m->error : ""; }
@@ -752,7 +769,7 @@ void owe_mpv_render_output(struct owe_mpv *m, struct owe_output *out) {
     if (owe_egl_prepare_output(app->egl, out) != 0) {
         return;
     }
-    owe_output_buffer_size(out, &w, &h);
+    owe_output_draw_size(out, &w, &h);
     if (w <= 0 || h <= 0) {
         return;
     }

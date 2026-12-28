@@ -77,4 +77,6 @@ int owe_wayland_output_count(struct owe_wayland *wl);
 void owe_wayland_mark_intro(struct owe_wayland *wl);
 
 void owe_output_buffer_size(const owe_output_t *out, int *w, int *h);
+void owe_output_draw_size(const owe_output_t *out, int *w, int *h);
+bool owe_source_buffer_size(int out_w, int out_h, int video_w, int video_h, int *w, int *h);
 void owe_wayland_outputs_max_size(struct owe_wayland *wl, int *w, int *h);

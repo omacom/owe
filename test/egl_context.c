@@ -43,7 +43,7 @@ static void test_window_resize(struct wl_egl_window *window, int width, int heig
 
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #x); exit(1); } } while (0)
 
-void owe_output_buffer_size(const owe_output_t *out, int *w, int *h) { *w = out->width; *h = out->height; }
+void owe_output_draw_size(const owe_output_t *out, int *w, int *h) { *w = out->width; *h = out->height; }
 
 /* Desktop OpenGL and OpenGL ES must pass the same checks, because drivers on
  * ARM SoCs can expose only OpenGL ES. */

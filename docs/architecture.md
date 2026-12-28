@@ -16,7 +16,10 @@ Full anchor, `exclusive_zone=-1`, empty input region, namespace
 and `wp_viewporter`, the buffer is sized at the preferred fractional
 scale and the viewport maps it to the logical surface size. A 1.25
 scale output then renders 1.25x pixels, not the 2x that an integer
-`wl_output.scale` would ask for. Without those protocols the buffer is
+`wl_output.scale` would ask for. A video with fewer pixels than the output,
+with no still or transition over it, gets a buffer of its own size, cropped
+to the output's shape, and the viewport has the compositor scale it.
+Without those protocols the buffer is
 sized `width*scale` by `height*scale` and the surface carries
 `buffer_scale=scale`.
 

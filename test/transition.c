@@ -267,6 +267,12 @@ static void verify_mixed_snapshot(int expected_w, int expected_h, const char *de
     unlink(path);
 }
 
+static int64_t property_int(const char *name) {
+    int64_t value = 0;
+    mpv_get_property(app.mpv->handle, name, MPV_FORMAT_INT64, &value);
+    return value;
+}
+
 static void make_media(void) {
     char path[256], log[2048];
     snprintf(path, sizeof(path), "%s/red.png", root);
@@ -735,6 +741,86 @@ int main(void) {
             unlink(rotated);
             command("{\"cmd\":\"park\"}");
         }
+    }
+
+    /* A small video on a large output is drawn at its own size, and the
+     * compositor scales it. Everything else keeps the output's size. */
+    {
+        int w = 0, h = 0;
+        verify(owe_source_buffer_size(2560, 1600, 1920, 1080, &w, &h) && w == 1728 && h == 1080 &&
+               owe_source_buffer_size(3456, 2234, 1920, 1080, &w, &h) && w == 1670 && h == 1080 &&
+               owe_source_buffer_size(1440, 2560, 1920, 1080, &w, &h) && w == 606 && h == 1080 &&
+               !owe_source_buffer_size(1920, 1080, 1920, 1080, &w, &h) &&
+               !owe_source_buffer_size(1920, 1080, 3840, 2160, &w, &h) &&
+               !owe_source_buffer_size(0, 0, 1920, 1080, &w, &h),
+               "only a video smaller than the output gets buffers of its own size");
+        owe_output_t *out = &outputs[0];
+        /* Four times the scale: 128x72 logical pixels are 512x288 on the output. */
+        out->preferred_scale = 480;
+        out->fractional = (struct wp_fractional_scale_v1 *)(uintptr_t)1;
+        out->viewport = (struct wp_viewport *)(uintptr_t)1;
+        owe_output_buffer_size(out, &out->buffer_w, &out->buffer_h);
+        snprintf(line, sizeof(line), "{\"cmd\":\"load\",\"path\":\"%s/blue.mp4\",\"kind\":\"video\"}", root);
+        uint64_t before = out->swaps;
+        command(line);
+        command("{\"cmd\":\"resume\"}");
+        int64_t deadline = now_ms() + 5000;
+        while (out->swaps == before && now_ms() < deadline) tick();
+        owe_output_draw_size(out, &w, &h);
+        verify(out->swaps == before + 1 && w == 128 && h == 72,
+               "the first frame of a small video is drawn at its own size");
+        /* The same for a video that is loaded paused. */
+        await_video();
+        command("{\"cmd\":\"park\"}");
+        command("{\"cmd\":\"pause\"}");
+        int64_t dropped = property_int("frame-drop-count");
+        before = out->swaps;
+        command(line);
+        deadline = now_ms() + 5000;
+        while (out->swaps == before && now_ms() < deadline) tick();
+        owe_output_draw_size(out, &w, &h);
+        verify(out->swaps == before + 1 && w == 128 && h == 72,
+               "the first frame of a small video that is paused is drawn at its own size");
+        /* mpv drops a frame that nobody takes for 200 ms. */
+        verify(property_int("frame-drop-count") == dropped, "mpv does not wait for the size to be known");
+        /* mpv tells the size of a video that replaces another after its frame. */
+        char large[256], log[1024];
+        snprintf(large, sizeof(large), "%s/large.mp4", root);
+        char *argv[] = {"ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=green:s=256x144:r=30:d=1",
+                        "-c:v", "libx264", "-threads", "1", "-pix_fmt", "yuv420p", large, NULL};
+        CHECK(owe_spawn_capture("ffmpeg", argv, log, sizeof(log), 10000) == 0);
+        await_video();
+        snprintf(line, sizeof(line), "{\"cmd\":\"load\",\"path\":\"%s\",\"kind\":\"video\"}", large);
+        command(line);
+        deadline = now_ms() + 5000;
+        int drawn_w = 0, drawn_h = 0;
+        while (drawn_w != 256 && now_ms() < deadline) {
+            before = out->swaps;
+            tick();
+            if (out->swaps != before) owe_output_draw_size(out, &drawn_w, &drawn_h);
+        }
+        verify(drawn_w == 256 && drawn_h == 144,
+               "a paused video that replaces another is drawn at its own size");
+        command("{\"cmd\":\"park\"}");
+        snprintf(line, sizeof(line), "{\"cmd\":\"load\",\"path\":\"%s/blue.mp4\",\"kind\":\"video\"}", root);
+        command(line);
+        command("{\"cmd\":\"resume\"}");
+        await_video();
+        owe_output_draw_size(out, &w, &h);
+        bool video_size = w == 128 && h == 72;
+        int max_w = 0, max_h = 0;
+        owe_wayland_outputs_max_size(&wl, &max_w, &max_h);
+        bool bounds_kept = max_w == 512 && max_h == 288;
+        still();
+        owe_output_draw_size(out, &w, &h);
+        verify(video_size && bounds_kept && w == 512 && h == 288,
+               "a still after a small video is drawn at the output's size");
+        out->fractional = NULL;
+        out->viewport = NULL;
+        out->preferred_scale = 0;
+        out->buffer_w = out->width;
+        out->buffer_h = out->height;
+        command("{\"cmd\":\"park\"}");
     }
 
     /* A fading still lets the compositor blend it. After the fade, the still

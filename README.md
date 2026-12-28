@@ -304,6 +304,9 @@ media is silent. Source files remain intact.
   compositor offers them. A 1.25 scale output draws 1.25x pixels, not the 2x
   that `wl_output.scale` alone would ask for. Without the protocols the
   renderer falls back to the integer `wl_output.scale`.
+- With both protocols, a video smaller than the output is drawn at its own
+  size and the compositor scales it. mpv then has nothing to enlarge, so
+  `scale` in `OWE_MPV_OPTIONS` does nothing for such a video.
 - Stills and video cover the output. Aspect ratio is preserved with a
   center crop, like `PreserveAspectCrop` in the Omarchy shell.
 - The renderer returns freed large allocations to the OS. glibc keeps
