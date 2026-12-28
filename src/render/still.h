@@ -24,7 +24,7 @@ const char *owe_still_path(struct owe_still *s);
 
 bool owe_still_render_output(struct owe_still *s, struct owe_output *out);
 void owe_still_render_opaque(struct owe_still *s, struct owe_output *out);
-bool owe_still_render_overlay(struct owe_still *s, struct owe_output *out);
+bool owe_still_render_overlay(struct owe_still *s, struct owe_output *out, bool draw);
 void owe_still_set_fade_ms(struct owe_still *s, int ms);
 void owe_still_set_fade_out(struct owe_still *s, int ms);
 void owe_still_set_fade_in(struct owe_still *s, int ms);

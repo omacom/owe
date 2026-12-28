@@ -18,10 +18,20 @@ const char *owed_hypr_covered_names(struct owed_hypr *h) { (void)h; return cover
 int owed_supervisor_send(struct owed_supervisor *s, const char *line, char *reply,
                          unsigned long reply_len) {
     yyjson_doc *doc;
-    (void)s;
-    snprintf(supervisor_last, sizeof(supervisor_last), "%s", line);
     doc = yyjson_read(line, strlen(line), 0);
     CHECK(doc);
+    yyjson_val *root = yyjson_doc_get_root(doc);
+    if (yyjson_equals_str(yyjson_obj_get(root, "cmd"), "load") &&
+        !yyjson_get_bool(yyjson_obj_get(root, "once")) &&
+        !yyjson_get_bool(yyjson_obj_get(root, "prepare"))) {
+        s->loads++;
+        s->last_hold = yyjson_get_bool(yyjson_obj_get(root, "hold"));
+        yyjson_doc_free(doc);
+        if (s->fail_load) return -1;
+        snprintf(reply, reply_len, "{\"status\":\"ok\"}");
+        return 0;
+    }
+    snprintf(supervisor_last, sizeof(supervisor_last), "%s", line);
     yyjson_doc_free(doc);
     skip_sends++;
     if (supervisor_fails || (supervisor_fail_cmd && strstr(line, supervisor_fail_cmd))) {
@@ -60,12 +70,6 @@ int owed_supervisor_feed_stop(struct owed_supervisor *s) {
 }
 int owed_supervisor_pause(struct owed_supervisor *s) { s->paused = true; return 0; }
 int owed_supervisor_resume(struct owed_supervisor *s) { s->paused = false; return 0; }
-int owed_supervisor_load(struct owed_supervisor *s, const char *path, const char *kind,
-                         const char *from, bool hold) {
-    s->loads++; (void)path; (void)kind; (void)from;
-    s->last_hold = hold;
-    return s->fail_load ? -1 : 0;
-}
 int owed_supervisor_ensure_running(struct owed_supervisor *s) {
     s->starts++;
     if (s->fail_start) return -1;
@@ -291,6 +295,7 @@ int main(void) {
     g_app.shell_enabled = 1;
     g_app.loaded_path[0] = '\0';
     g_app.loaded_kind[0] = '\0';
+    strcpy(g_app.transition_from, "/still.png");
     int loads_before_handoff = renderer.loads;
     shell_plugin_calls = 0;
     /* The renderer still holds the frame it paused for the shell. The new
@@ -886,11 +891,11 @@ int main(void) {
         CHECK(g_app.intro_prepared);
         CHECK(owed_app_prepare_intro(prepared) == 0);
         CHECK(g_app.intro_prepared && strstr(supervisor_last, "\"prepare\":true"));
-        CHECK(prepared_intro_matches(copy));
+        CHECK(prepared_intro_matches(copy, NULL));
         snprintf(published, sizeof(published), "%s.live", staged);
         CHECK(rename(staged, published) == 0);
         snprintf(prepared, sizeof(prepared), "%s/intro.mp4", published);
-        CHECK(prepared_intro_matches(prepared));
+        CHECK(prepared_intro_matches(prepared, NULL));
         CHECK(owed_app_prepare_intro(copy) == 0); /* no second load */
         CHECK(owed_app_start_intro(copy, false, false) == 0);
         CHECK(strstr(supervisor_last, "intro-start") && g_app.intro_prepared);
@@ -903,18 +908,18 @@ int main(void) {
         b = open(copy, O_WRONLY);
         CHECK(b >= 0 && write(b, "clip-b", 6) == 6);
         close(b);
-        CHECK(!prepared_intro_matches(copy));
+        CHECK(!prepared_intro_matches(copy, NULL));
         a = open(prepared, O_WRONLY);
         CHECK(a >= 0 && write(a, "clip-c", 6) == 6);
         /* Fast writes can share a timestamp on the builder filesystem.
          * Advance mtime explicitly to exercise prepared-file invalidation. */
         struct timespec changed_times[2] = {
             { .tv_nsec = UTIME_OMIT },
-            { .tv_sec = g_app.intro_prepared_mtime.tv_sec + 1 }
+            { .tv_sec = g_app.intro_clip.id.mtime.tv_sec + 1 }
         };
         CHECK(futimens(a, changed_times) == 0);
         close(a);
-        CHECK(!prepared_intro_matches(prepared));
+        CHECK(!prepared_intro_matches(prepared, NULL));
         clear_prepared_intro();
         CHECK(owed_app_prepare_intro(copy) == 0);
         g_app.renderer_warm_until_ms = monotonic_ms() - 1;

@@ -74,6 +74,7 @@ static bool battery_poster_active(void) {
 #define THEME_LOOP_DELAY_MS 1500
 
 static void set_source(const char *path, owe_media_kind_t kind);
+static void clear_prepared_intro(void);
 static void on_renderer_replaced(void);
 #define SHELL_START_RETRY_MS 1000
 #define SHELL_RESYNC_RETRY_MS 5000
@@ -125,18 +126,85 @@ static int64_t media_deadline(const char *kind) {
            (strcmp(kind, "still") == 0 ? OWE_STILL_TIMEOUT_MS : MEDIA_READY_TIMEOUT_MS);
 }
 
-static int load_if_needed(const char *path, const char *kind) {
+static owed_file_id_t stat_id(const struct stat *st) {
+    return (owed_file_id_t){.dev = st->st_dev, .ino = st->st_ino, .size = st->st_size,
+                            .mtime = st->st_mtim, .ctime = st->st_ctim};
+}
+
+static bool same_file_id(owed_file_id_t a, owed_file_id_t b) {
+    return a.dev == b.dev && a.ino == b.ino && a.size == b.size &&
+           a.mtime.tv_sec == b.mtime.tv_sec && a.mtime.tv_nsec == b.mtime.tv_nsec &&
+           a.ctime.tv_sec == b.ctime.tv_sec && a.ctime.tv_nsec == b.ctime.tv_nsec;
+}
+
+/* Only theme loops and one-shot intros have companion clips. A missing or
+ * unusable companion leaves the ordinary load unchanged. */
+static const char *panorama_for(const char *path, char out[PATH_MAX], owed_file_id_t *id) {
+    const char *dot = strrchr(path, '.');
+    struct stat st;
+    if (!dot || dot == path || dot[-1] == '/' || strcmp(dot, ".mp4") != 0 ||
+        snprintf(out, PATH_MAX, "%.*s@32x9.mp4", (int)(dot - path), path) >= PATH_MAX ||
+        stat(out, &st) != 0 || !S_ISREG(st.st_mode) || access(out, R_OK) != 0) {
+        return NULL;
+    }
+    if (id) *id = stat_id(&st);
+    return out;
+}
+
+enum load_mode { LOAD_MEDIA, LOAD_INTRO, LOAD_PREPARE };
+
+static int send_load(const char *path, const char *panorama, const char *kind,
+                     const char *from, enum load_mode mode) {
+    yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
+    yyjson_mut_val *root = doc ? yyjson_mut_obj(doc) : NULL;
+    char reply[8192];
+    char *line = NULL;
+    size_t len;
+    int rc = -1;
+    if (!root || !yyjson_mut_obj_add_str(doc, root, "cmd", "load") ||
+        !yyjson_mut_obj_add_str(doc, root, "path", path) ||
+        !yyjson_mut_obj_add_str(doc, root, "kind", kind)) goto done;
+    if (from && *from && !yyjson_mut_obj_add_str(doc, root, "from", from)) goto done;
+    if (mode == LOAD_MEDIA) {
+        if (from && *from) {
+            if (!yyjson_mut_obj_add_bool(doc, root, "hold", g_app.handoff_pending)) goto done;
+        } else if (!yyjson_mut_obj_add_bool(doc, root, "async", true)) goto done;
+    } else if (!yyjson_mut_obj_add_bool(doc, root, mode == LOAD_PREPARE ? "prepare" : "once", true) ||
+               !yyjson_mut_obj_add_bool(doc, root, "mute", true)) goto done;
+    if (panorama && !yyjson_mut_obj_add_str(doc, root, "panorama", panorama)) goto done;
+    line = yyjson_mut_val_write(root, 0, &len);
+    /* With three heavily escaped filenames, even PATH_MAX paths can exceed
+     * the line limit. Never lose the main clip for an optional one. */
+    if (line && panorama && len >= OWE_IPC_MAX_LINE - 1) {
+        free(line);
+        yyjson_mut_obj_remove_key(root, "panorama");
+        line = yyjson_mut_val_write(root, 0, NULL);
+    }
+    if (line && owed_supervisor_send(g_app.supervisor, line, reply, sizeof(reply)) == 0) {
+        if (owe_json_ok(reply)) rc = 0;
+        else OWE_ERROR("renderer load rejected: %s", reply);
+    }
+done:
+    free(line);
+    yyjson_mut_doc_free(doc);
+    return rc;
+}
+
+static int load_if_needed(const char *path, const char *kind, bool loop) {
     owed_app_t *app = &g_app;
     if (!path || !*path || !kind || !*kind) {
         return -1;
     }
-    if (strcmp(app->loaded_path, path) == 0 && strcmp(app->loaded_kind, kind) == 0) {
+    if (app->loaded_loop == loop && strcmp(app->loaded_path, path) == 0 &&
+        strcmp(app->loaded_kind, kind) == 0) {
         return 0;
     }
+    char wide[PATH_MAX];
+    owed_file_id_t panorama_id = {0};
+    const char *panorama = loop ? panorama_for(path, wide, &panorama_id) : NULL;
     copy_path(g_load_path, sizeof(g_load_path), path);
-    if (owed_supervisor_load(app->supervisor, path, kind,
-                             strcmp(kind, "video") == 0 ? app->transition_from : NULL,
-                             app->handoff_pending) != 0) {
+    if (send_load(path, panorama, kind, strcmp(kind, "video") == 0 ? app->transition_from : NULL,
+                  LOAD_MEDIA) != 0) {
         OWE_ERROR("renderer load failed: %s", path);
         /* The renderer keeps its previous media after a rejected load, so
          * loaded_path stays as the last successful media to keep policy in
@@ -151,6 +219,10 @@ static int load_if_needed(const char *path, const char *kind) {
      * fails later falls back to it. */
     copy_path(app->restore_path, sizeof(app->restore_path), app->last_good_path);
     copy_path(app->restore_kind, sizeof(app->restore_kind), app->last_good_kind);
+    app->restore_loop = app->last_good_loop;
+    clear_prepared_intro();
+    app->loaded_loop = loop;
+    app->loop_panorama_id = panorama_id;
     app->transition_from[0] = '\0';
     /* The load replaces the held still, so an old release must not start the
      * fade of a new hold. */
@@ -474,7 +546,9 @@ static void release_held_transition(void) {
 }
 
 static void clear_prepared_intro(void) {
-    if (g_app.intro_prepared) close(g_app.intro_prepared_fd);
+    if (!g_app.intro_prepared) return;
+    close(g_app.intro_clip.fd);
+    if (g_app.intro_panorama.fd >= 0) close(g_app.intro_panorama.fd);
     g_app.intro_prepared = false;
 }
 
@@ -504,6 +578,7 @@ static void process_shell_handoff(void) {
         if (!app->handoff_pending && app->engine == OWE_ENGINE_SHELL &&
             owed_render_is_alive(app->supervisor)) {
             char reply[1024];
+            clear_prepared_intro();
             if (owed_supervisor_send(app->supervisor, "{\"cmd\":\"park\"}", reply, sizeof(reply)) == 0 &&
                 owe_json_ok(reply)) {
                 app->renderer_warm_until_ms = monotonic_ms() + RENDERER_WARM_MS;
@@ -698,40 +773,53 @@ static ssize_t pread_full(int fd, char *buf, size_t len, off_t offset) {
     return (ssize_t)done;
 }
 
-/* Staging can rename or copy the selected file. Retain its descriptor and
- * compare bytes so only that decoded clip can be reused, even after a rename. */
-static bool prepared_intro_matches(const char *path) {
-    struct stat saved, candidate;
+static owed_intro_clip_t open_intro_clip(const char *path) {
+    struct stat st;
+    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    if (fd >= 0) {
+        if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode)) {
+            return (owed_intro_clip_t){.fd = fd, .id = stat_id(&st)};
+        }
+        close(fd);
+    }
+    return (owed_intro_clip_t){.fd = -1};
+}
+
+/* Staging can rename or copy either clip. The saved inode must still be
+ * unchanged, and a staged copy must contain exactly its bytes. */
+static bool clip_matches(const owed_intro_clip_t *clip, const owed_intro_clip_t *candidate) {
+    struct stat saved;
     char a[8192], b[8192];
     off_t offset = 0;
-    int fd;
-    bool matches = false;
-    if (!g_app.intro_prepared || !owed_render_is_alive(g_app.supervisor) ||
-        fstat(g_app.intro_prepared_fd, &saved) != 0 ||
-        saved.st_dev != g_app.intro_prepared_dev || saved.st_ino != g_app.intro_prepared_ino ||
-        saved.st_size != g_app.intro_prepared_size ||
-        saved.st_mtim.tv_sec != g_app.intro_prepared_mtime.tv_sec ||
-        saved.st_mtim.tv_nsec != g_app.intro_prepared_mtime.tv_nsec ||
-        saved.st_ctim.tv_sec != g_app.intro_prepared_ctime.tv_sec ||
-        saved.st_ctim.tv_nsec != g_app.intro_prepared_ctime.tv_nsec) return false;
-    fd = open(path, O_RDONLY | O_CLOEXEC);
-    if (fd < 0) return false;
-    if (fstat(fd, &candidate) != 0 || candidate.st_size != saved.st_size) goto done;
-    if (candidate.st_dev == saved.st_dev && candidate.st_ino == saved.st_ino) {
-        matches = true;
-        goto done;
-    }
+    if (candidate->fd < 0 || clip->fd < 0) return candidate->fd == clip->fd;
+    if (fstat(clip->fd, &saved) != 0 || !same_file_id(stat_id(&saved), clip->id) ||
+        candidate->id.size != saved.st_size) return false;
+    if (candidate->id.dev == saved.st_dev && candidate->id.ino == saved.st_ino) return true;
     while (offset < saved.st_size) {
         off_t remain = saved.st_size - offset;
         size_t chunk = remain > (off_t)sizeof(a) ? sizeof(a) : (size_t)remain;
-        ssize_t count = pread_full(g_app.intro_prepared_fd, a, chunk, offset);
-        if (count != (ssize_t)chunk || pread_full(fd, b, chunk, offset) != count ||
-            memcmp(a, b, chunk)) goto done;
+        ssize_t count = pread_full(clip->fd, a, chunk, offset);
+        if (count != (ssize_t)chunk || pread_full(candidate->fd, b, chunk, offset) != count ||
+            memcmp(a, b, chunk)) return false;
         offset += count;
     }
-    matches = true;
-done:
-    close(fd);
+    return true;
+}
+
+static bool prepared_intro_matches(const char *path, const char *panorama) {
+    if (!g_app.intro_prepared || !owed_render_is_alive(g_app.supervisor) ||
+        (panorama != NULL) != (g_app.intro_panorama.fd >= 0)) return false;
+    if (panorama) {
+        owed_intro_clip_t sidecar = open_intro_clip(panorama);
+        if (sidecar.fd < 0) return false;
+        bool matches = clip_matches(&g_app.intro_panorama, &sidecar);
+        close(sidecar.fd);
+        if (!matches) return false;
+    }
+    owed_intro_clip_t clip = open_intro_clip(path);
+    if (clip.fd < 0) return false;
+    bool matches = clip_matches(&g_app.intro_clip, &clip);
+    close(clip.fd);
     return matches;
 }
 
@@ -743,6 +831,7 @@ static int warm_renderer(bool startup) {
                    (app->engine != OWE_ENGINE_SHELL || app->shell_enabled != 1)) ||
         (app->power && (owed_power_locked(app->power) || owed_power_sleeping(app->power))) ||
         (app->hypr && owed_hypr_locked(app->hypr))) return -1;
+    if (app->intro_prepared && !owed_render_is_alive(app->supervisor)) clear_prepared_intro();
     if (ensure_renderer() != 0) return -1;
     app->renderer_warm_until_ms = monotonic_ms() + RENDERER_WARM_MS;
     return 0;
@@ -753,40 +842,37 @@ int owed_app_warm_renderer(void) {
 }
 
 static int prepare_intro(const char *path, bool startup) {
-    struct stat st;
-    char reply[1024], fd_path[128], *quoted, *line = NULL;
-    int fd, rc = -1;
-    fd = open(path, O_RDONLY | O_CLOEXEC);
-    if (fd < 0) return -1;
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) goto done;
-    if (warm_renderer(startup) != 0) goto done;
-    if (prepared_intro_matches(path)) {
-        close(fd);
+    char wide[PATH_MAX], fd_path[64], fd_wide[64];
+    owed_intro_clip_t clip = open_intro_clip(path);
+    if (clip.fd < 0) return -1;
+    const char *panorama = panorama_for(path, wide, NULL);
+    owed_intro_clip_t sidecar = {.fd = -1};
+    if (panorama) sidecar = open_intro_clip(panorama);
+    int rc = warm_renderer(startup);
+    if (rc != 0) goto done;
+    if (g_app.intro_prepared && clip_matches(&g_app.intro_panorama, &sidecar) &&
+        clip_matches(&g_app.intro_clip, &clip)) {
+        g_app.shell_stop_at_ms = 0;
+        goto done;
+    }
+
+    /* Pin both inodes before the staged directory moves, through the
+     * renderer's first playback frame on every output. */
+    snprintf(fd_path, sizeof(fd_path), "/proc/%ld/fd/%d", (long)getpid(), clip.fd);
+    if (sidecar.fd >= 0)
+        snprintf(fd_wide, sizeof(fd_wide), "/proc/%ld/fd/%d", (long)getpid(), sidecar.fd);
+    rc = send_load(fd_path, sidecar.fd >= 0 ? fd_wide : NULL, "video", NULL, LOAD_PREPARE);
+    clear_prepared_intro();
+    if (rc == 0) {
+        g_app.intro_prepared = true;
+        g_app.intro_clip = clip;
+        g_app.intro_panorama = sidecar;
+        g_app.shell_stop_at_ms = 0;
         return 0;
     }
-    /* The staged directory can move while the decoder starts. Keep this
-     * opened inode available until it has produced the first playback frame. */
-    snprintf(fd_path, sizeof(fd_path), "/proc/%ld/fd/%d", (long)getpid(), fd);
-    quoted = owe_json_quote(fd_path);
-    if (quoted && asprintf(&line, "{\"cmd\":\"load\",\"kind\":\"video\",\"prepare\":true,\"mute\":true,\"path\":%s}", quoted) >= 0 &&
-        owed_supervisor_send(g_app.supervisor, line, reply, sizeof(reply)) == 0 && owe_json_ok(reply)) {
-        clear_prepared_intro();
-        g_app.intro_prepared = true;
-        g_app.intro_prepared_fd = fd;
-        g_app.intro_prepared_dev = st.st_dev;
-        g_app.intro_prepared_ino = st.st_ino;
-        g_app.intro_prepared_size = st.st_size;
-        g_app.intro_prepared_mtime = st.st_mtim;
-        g_app.intro_prepared_ctime = st.st_ctim;
-        g_app.shell_stop_at_ms = 0;
-        rc = 0;
-    } else {
-        clear_prepared_intro();
-    }
-    free(quoted);
-    free(line);
 done:
-    if (rc != 0) close(fd);
+    close(clip.fd);
+    if (sidecar.fd >= 0) close(sidecar.fd);
     return rc;
 }
 
@@ -796,11 +882,7 @@ int owed_app_prepare_intro(const char *path) {
 
 int owed_app_start_intro(const char *path, bool from_still, bool hold) {
     owed_app_t *app = &g_app;
-    char reply[8192] = "";
-    char *quoted = NULL;
-    char *from = NULL;
-    char *line = NULL;
-    int rc;
+    char wide[PATH_MAX];
     bool prepared;
     bool login;
     bool shell_has_still;
@@ -834,7 +916,8 @@ int owed_app_start_intro(const char *path, bool from_still, bool hold) {
         (app->hypr && owed_hypr_screensaver(app->hypr))) {
         return -1;
     }
-    prepared = !from_still && shell_has_still && prepared_intro_matches(path);
+    const char *panorama = panorama_for(path, wide, NULL);
+    prepared = !from_still && shell_has_still && prepared_intro_matches(path, panorama);
     /* Starting on the first frame relies on a renderer surface that is still
      * unmapped. A renderer already on screen, such as one that kept the still
      * when the shell could not take it back, would clear that still to black
@@ -854,38 +937,17 @@ int owed_app_start_intro(const char *path, bool from_still, bool hold) {
     if (!owed_render_is_alive(app->supervisor) && ensure_renderer() != 0) {
         return -1;
     }
-    if (prepared && login) {
-        /* owed_app_poll_intro releases the shell first, then starts it. */
-    } else if (prepared) {
-        line = strdup("{\"cmd\":\"intro-start\"}");
-        if (!line) goto fail;
-    } else {
-        quoted = owe_json_quote(path);
-        from = owe_json_quote(app->source_path);
-        if (!quoted || !from) {
+    if (!prepared) {
+        clear_prepared_intro();
+        /* First-frame mode prepares no outgoing still, so the surface
+         * stays unmapped until the intro's first frame. */
+        if (send_load(path, panorama, "video", from_still ? app->source_path : NULL, LOAD_INTRO) != 0)
             goto fail;
-        }
-        /* Starting on the first frame there is no outgoing still to prepare, so a new
-         * renderer surface stays unmapped until the intro's first frame. */
-        if (asprintf(&line, "{\"cmd\":\"load\",\"path\":%s,\"kind\":\"video\","
-                            "\"once\":true,\"mute\":true%s%s}", quoted,
-                     from_still ? ",\"from\":" : "", from_still ? from : "") < 0) {
-            goto fail;
-        }
-        free(quoted);
-        quoted = NULL;
-        free(from);
-        from = NULL;
-    }
-    if (!prepared) clear_prepared_intro();
-    if (line) {
-        rc = owed_supervisor_send(app->supervisor, line, reply, sizeof(reply));
-        free(line);
-        line = NULL;
-        if (rc != 0 || !owe_json_ok(reply)) {
-            OWE_ERROR("intro load rejected: %s", reply);
-            goto fail;
-        }
+    } else if (!login) {
+        /* At login owed_app_poll_intro releases the shell first. */
+        char reply[8192];
+        if (owed_supervisor_send(app->supervisor, "{\"cmd\":\"intro-start\"}", reply, sizeof(reply)) != 0 ||
+            !owe_json_ok(reply)) goto fail;
     }
     app->intro_active = 1;
     app->intro_release_first = prepared && login;
@@ -914,9 +976,6 @@ int owed_app_start_intro(const char *path, bool from_still, bool hold) {
     return 0;
 fail:
     clear_prepared_intro();
-    free(quoted);
-    free(from);
-    free(line);
     if (app->engine != OWE_ENGINE_RENDERER && owed_render_is_alive(app->supervisor)) {
         owed_supervisor_stop(app->supervisor);
     }
@@ -1211,7 +1270,7 @@ static void media_failed(void) {
     }
     if (*app->restore_path &&
         strcmp(app->restore_path, app->loaded_path) != 0) {
-        if (load_if_needed(app->restore_path, app->restore_kind) == 0) {
+        if (load_if_needed(app->restore_path, app->restore_kind, app->restore_loop) == 0) {
             OWE_INFO("recovered to %s", app->restore_path);
             apply_playback_state();
         }
@@ -1282,6 +1341,7 @@ static void check_media_ready(void) {
         g_load_path[0] = '\0';
         copy_path(app->last_good_path, sizeof(app->last_good_path), app->loaded_path);
         copy_path(app->last_good_kind, sizeof(app->last_good_kind), app->loaded_kind);
+        app->last_good_loop = app->loaded_loop;
         OWE_INFO("media ready: %s", app->loaded_path);
     } else {
         yyjson_doc_free(doc);
@@ -1351,7 +1411,7 @@ static void sync_output_skips(void) {
 }
 
 static void finish_media(const char *path, const char *kind) {
-    if (load_if_needed(path, kind) != 0) {
+    if (load_if_needed(path, kind, *g_app.loop_still && strcmp(kind, "video") == 0) != 0) {
         return;
     }
     apply_playback_state();
@@ -1660,7 +1720,7 @@ static void on_renderer_replaced(void) {
         /* process_theme_loop puts a failed theme loop's still back. */
         if (!*app->loop_still && *app->last_good_path &&
             strcmp(app->last_good_path, g_crash_loaded) != 0 &&
-            load_if_needed(app->last_good_path, app->last_good_kind) == 0) {
+            load_if_needed(app->last_good_path, app->last_good_kind, app->last_good_loop) == 0) {
             OWE_INFO("recovered to %s", app->last_good_path);
             apply_playback_state();
         }
@@ -1671,19 +1731,20 @@ static void on_renderer_replaced(void) {
 /* A file that is gone gets a zero id, which matches nothing. */
 static owed_file_id_t file_id(const char *path) {
     struct stat st;
-    owed_file_id_t id = {0};
-    if (stat(path, &st) == 0) {
-        id = (owed_file_id_t){.dev = st.st_dev, .ino = st.st_ino, .size = st.st_size,
-                              .mtime = st.st_mtim, .ctime = st.st_ctim};
-    }
-    return id;
+    return stat(path, &st) == 0 ? stat_id(&st) : (owed_file_id_t){0};
 }
 
 static bool file_is(const char *path, const owed_file_id_t *id) {
     owed_file_id_t now = file_id(path);
-    return now.ino != 0 && now.dev == id->dev && now.ino == id->ino && now.size == id->size &&
-           now.mtime.tv_sec == id->mtime.tv_sec && now.mtime.tv_nsec == id->mtime.tv_nsec &&
-           now.ctime.tv_sec == id->ctime.tv_sec && now.ctime.tv_nsec == id->ctime.tv_nsec;
+    return now.ino != 0 && same_file_id(now, *id);
+}
+
+static bool loop_panorama_current(const owed_app_t *app) {
+    char wide[PATH_MAX];
+    owed_file_id_t now = {0};
+    panorama_for(app->source_path, wide, &now);
+    /* Unlike the loop itself, the companion can be absent on both loads. */
+    return same_file_id(now, app->loop_panorama_id);
 }
 
 /* The daemon stops asking once a video is ready, but its playback can still
@@ -1711,7 +1772,7 @@ bool owed_app_background_is_current(const char *resolved_path) {
            strcmp(app->source_kind, "still") != 0 &&
            strcmp(*app->loop_still ? app->loop_still : app->source_path, resolved_path) == 0 &&
            file_is(resolved_path, &app->link_id) && file_is(app->source_path, &app->source_id) &&
-           renderer_still_plays(app);
+           (!app->loaded_loop || loop_panorama_current(app)) && renderer_still_plays(app);
 }
 
 void owed_app_on_background_changed(const char *resolved_path) {
@@ -1737,7 +1798,8 @@ void owed_app_on_background_changed(const char *resolved_path) {
     }
     app->loop_still[0] = '\0';
     app->loop_failed[0] = '\0';
-    if (kind != OWE_KIND_STILL || owe_theme_loop_for(resolved_path, app->loop_path, sizeof(app->loop_path)) != 0) {
+    if (kind != OWE_KIND_STILL || owe_theme_loop_for(resolved_path, app->loop_path, sizeof(app->loop_path)) != 0 ||
+        access(app->loop_path, R_OK) != 0) {
         app->loop_path[0] = '\0';
     }
     app->loop_at_ms = monotonic_ms() + THEME_LOOP_DELAY_MS;

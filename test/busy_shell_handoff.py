@@ -15,7 +15,7 @@ import sys
 import tempfile
 import time
 
-from daemon import MOCK, call
+from daemon import MOCK, call, read_commands
 
 owed = Path(sys.argv[1]).resolve()
 
@@ -85,7 +85,7 @@ with tempfile.TemporaryDirectory(prefix='owe-busy-') as directory:
             # delays the intro: owed asks again and the clip plays.
             (root / 'busy').touch()
             commands = root / 'commands.jsonl'
-            seen = len(commands.read_text().splitlines()) if commands.exists() else 0
+            seen = len(read_commands(commands))
             reply = call(sock, 'intro', path=str(root / 'intro.mp4'))
             if reply.get('status') != 'ok':
                 fail(f'the daemon accepts the intro: {reply}', root)
@@ -99,7 +99,7 @@ with tempfile.TemporaryDirectory(prefix='owe-busy-') as directory:
             # The clip, already playing behind the still, holds its frame
             # before the shell is asked, since a busy shell can take longer
             # to answer than the clip runs, and plays on once it is revealed.
-            sent = [json.loads(line)['cmd'] for line in commands.read_text().splitlines()[seen:]]
+            sent = [cmd['cmd'] for cmd in read_commands(commands)[seen:]]
             if 'pause' not in sent or 'shell' not in sent or sent.index('pause') > sent.index('shell'):
                 fail(f'an intro pauses its clip before asking a busy shell; sent={sent}', root)
             if 'resume' not in sent[sent.index('pause'):]:

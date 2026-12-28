@@ -9,7 +9,8 @@
 ## Renderer
 
 One `mpv_handle` plus one `mpv_render_context` with type
-`MPV_RENDER_API_TYPE_OPENGL` and `MPV_RENDER_PARAM_WL_DISPLAY`.
+`MPV_RENDER_API_TYPE_OPENGL` and `MPV_RENDER_PARAM_WL_DISPLAY` per active video framing.
+A theme can supply a silent `@32x9.mp4` next to an intro or loop. One decoder serves all screens of the same shape. Only a mix of 32:9 and ordinary screens with both videos available uses two. Each player's frame notifications schedule only its outputs. A display reconfiguration reselects the clips, including when a screen is connected or removed during playback.
 One `zwlr_layer_surface_v1` per output on the background layer.
 Full anchor, `exclusive_zone=-1`, empty input region, namespace
 `owe-background`. When the compositor offers `wp_fractional_scale_v1`
@@ -93,7 +94,7 @@ resolves the matching intro, then calls `owe intro <path>`. The daemon
 starts the renderer if needed and loads the file with `once`, `mute`, and the
 current still as its transition source. The renderer presents that still before
 the shell releases its layer, then fades it out over the intro. At EOF the renderer
-fades the final frame into the matching still and holds it while the shell returns. The
+fades the final frame into the matching still and holds it while the shell returns. The panoramic view holds its own last frame until the shell presents its wide still, rather than zooming into the center of the original still. The
 daemon ends an intro early when the screen locks, the session sleeps, a
 fullscreen window appears, the background changes, or the renderer dies.
 A refresh that still names the intro's own still file, such as the theme-set

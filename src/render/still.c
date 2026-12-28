@@ -594,7 +594,7 @@ void owe_still_render_opaque(struct owe_still *s, struct owe_output *out) {
 
 /* Blend a fading still over whatever is already in the framebuffer. Returns
  * true when the frame is the last frame of the fade. */
-bool owe_still_render_overlay(struct owe_still *s, struct owe_output *out) {
+bool owe_still_render_overlay(struct owe_still *s, struct owe_output *out, bool draw) {
     struct timespec now;
     float alpha = 1.0f;
     bool last = true;
@@ -602,7 +602,7 @@ bool owe_still_render_overlay(struct owe_still *s, struct owe_output *out) {
         return true;
     }
     if (s->held) {
-        owe_egl_draw_texture_overlay(s->egl, out, s->tex, 1.0f, s->tex_w, s->tex_h);
+        if (draw) owe_egl_draw_texture_overlay(s->egl, out, s->tex, 1.0f, s->tex_w, s->tex_h);
         return true;
     }
     /* Decode and output delays must not consume the visible transition. */
@@ -623,7 +623,7 @@ bool owe_still_render_overlay(struct owe_still *s, struct owe_output *out) {
     } else {
         alpha = s->fade_in ? 1.0f : 0.0f;
     }
-    owe_egl_draw_texture_overlay(s->egl, out, s->tex, alpha, s->tex_w, s->tex_h);
+    if (draw) owe_egl_draw_texture_overlay(s->egl, out, s->tex, alpha, s->tex_w, s->tex_h);
     return last;
 }
 

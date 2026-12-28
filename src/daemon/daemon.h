@@ -40,6 +40,11 @@ typedef struct owed_file_id {
     struct timespec ctime;
 } owed_file_id_t;
 
+typedef struct owed_intro_clip {
+    int fd;
+    owed_file_id_t id;
+} owed_intro_clip_t;
+
 typedef struct owed_app {
     owe_config_t config;
     struct owed_watch *watch;
@@ -69,12 +74,8 @@ typedef struct owed_app {
     int64_t shell_start_until_ms;
     int64_t renderer_warm_until_ms;
     bool intro_prepared;
-    int intro_prepared_fd;
-    dev_t intro_prepared_dev;
-    ino_t intro_prepared_ino;
-    off_t intro_prepared_size;
-    struct timespec intro_prepared_mtime;
-    struct timespec intro_prepared_ctime;
+    owed_intro_clip_t intro_clip;
+    owed_intro_clip_t intro_panorama;
     /* A login intro prepared at startup: until this time the shell keeps the
      * still it draws by itself, without a handoff the intro would undo. */
     int64_t login_intro_until_ms;
@@ -94,13 +95,17 @@ typedef struct owed_app {
 
     char loaded_path[4096];
     char loaded_kind[16];
+    bool loaded_loop;
+    owed_file_id_t loop_panorama_id;
 
     /* The media that proved it plays, and the previous media captured when a
      * new load starts. A video that never presents a frame falls back to it. */
     char last_good_path[4096];
     char last_good_kind[16];
+    bool last_good_loop;
     char restore_path[4096];
     char restore_kind[16];
+    bool restore_loop;
     /* The still on screen when a video load starts, so the renderer can fade
      * the new video in over it. */
     char transition_from[4096];

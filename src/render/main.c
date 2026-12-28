@@ -229,9 +229,10 @@ int main(int argc, char **argv) {
         int ipcfd = owe_render_ipc_fd(g_app.ipc);
         int feedfd = owe_feed_fd(g_app.feed);
         int mpvfd = owe_mpv_fd(g_app.mpv);
+        int secondfd = owe_mpv_fd(owe_mpv_secondary(g_app.mpv));
         int stillfd = owe_still_fd(g_app.still);
         int transitionfd = owe_still_fd(g_app.transition);
-        struct pollfd pfds[7 + OWE_IPC_MAX_CLIENTS + OWE_FEED_MAX_CLIENTS];
+        struct pollfd pfds[8 + OWE_IPC_MAX_CLIENTS + OWE_FEED_MAX_CLIENTS];
         int n = 0;
         int wl_pfd_idx = -1;
         int rc;
@@ -259,6 +260,9 @@ int main(int argc, char **argv) {
             pfds[n].fd = mpvfd;
             pfds[n].events = POLLIN;
             n++;
+        }
+        if (secondfd >= 0) {
+            pfds[n++] = (struct pollfd){.fd = secondfd, .events = POLLIN};
         }
         if (stillfd >= 0) {
             pfds[n].fd = stillfd;
@@ -313,7 +317,7 @@ int main(int argc, char **argv) {
                 owe_render_ipc_accept(g_app.ipc);
             } else if (pfds[i].fd == feedfd) {
                 owe_feed_accept(g_app.feed);
-            } else if (pfds[i].fd == mpvfd) {
+            } else if (pfds[i].fd == mpvfd || pfds[i].fd == secondfd) {
                 mpv_ready = true;
             }
         }
@@ -334,7 +338,7 @@ int main(int argc, char **argv) {
                     owe_mpv_report_swap(g_app.mpv);
                 }
             } else {
-                owe_app_request_render();
+                owe_mpv_request_frames(g_app.mpv);
             }
         }
     }

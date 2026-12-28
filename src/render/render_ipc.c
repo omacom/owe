@@ -217,7 +217,9 @@ static void handle_load(struct owe_render_ipc *ipc, struct owe_ipc_client *c, yy
             OWE_WARN("Transition image is not a readable local file");
             from = "";
         }
-        if (owe_mpv_load(app->mpv, path, !once && !prepare) != 0) {
+        yyjson_val *vwide = yyjson_obj_get(root, "panorama");
+        const char *wide = vwide && owe_json_path(vwide) ? yyjson_get_str(vwide) : NULL;
+        if (owe_mpv_load(app->mpv, path, wide && wide[0] == '/' ? wide : NULL, !once && !prepare) != 0) {
             send_err(c, "video load failed");
             return;
         }

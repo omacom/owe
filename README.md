@@ -13,8 +13,8 @@ It changes no packaged Omarchy file.
 - `owed` — policy daemon. It watches the background symlink, tracks Hyprland,
   lock, idle, DPMS, and battery state, and commands the renderer.
 - `owe-render` — C renderer. It owns all layer-shell surfaces while a
-  moving background plays. It decodes video once through `libmpv` with
-  hardware decode and draws N outputs. It draws a poster still as a
+  moving background plays. It decodes each active framing once through
+  `libmpv` with hardware decode and shares it across matching outputs. It draws a poster still as a
   static GL texture only in battery poster mode. The daemon stops it
   while a still background shows and gives the layer back to the shell.
 - `owe` — CLI. It controls every daemon and renderer function.
@@ -38,6 +38,8 @@ omarchy hook install theme-set /usr/share/owe/10-owe-sync
 The daemon also watches the background symlink directly.
 A still with a theme loop beside it, `loops/<stem>.mp4` next to `<stem>.<ext>`, plays the loop in its place while Hyprland's animations are on and the machine is on AC power; the symlink keeps naming the still, and turning animations off or unplugging goes back to it. Set `[loops] mode` to `"on"` to keep playing on battery or `"off"` to stay on the still.
 The hook requests a refresh after the theme changes. A video that already plays from unchanged files keeps playing.
+
+For a super ultrawide monitor, put `loops/road@32x9.mp4` beside `loops/road.mp4`, or `intros/road@32x9.mp4` beside `intros/road.mp4`. Keep the original. Use a silent 32:9 MP4 with the same frame rate and timing; the intro should end on the panoramic still, and the loop should start there. Only 32:9 outputs use the extra clip. Other screens, and themes without a usable companion, play the original. No change to the wallpaper symlink or commands is needed.
 
 Or build from source, as below.
 
@@ -146,6 +148,7 @@ Commands:
 
 - `{"cmd":"hello"}` — reply `{"status":"ok","version":1}`.
 - `{"cmd":"load","path":"/abs/file","kind":"video|still"}` — load media. `"once":true` and `"mute":true` load a one-shot intro. `"prepare":true` decodes a paused opening frame offscreen instead.
+- Add `"panorama":"/abs/road@32x9.mp4"` for the 32:9 view of a theme loop or intro. The `path` in `status` still identifies the original request.
 - Add `"from":"/abs/still.png"` to a video load to fade that still into the video. Add `"hold":true` to keep the still opaque over the playing video until `transition-start`.
 - Add `"async":true` to a still load for an immediate acknowledgement.
   Poll `status` until `ready` is true and `path` matches the request.

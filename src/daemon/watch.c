@@ -161,7 +161,7 @@ int owed_watch_poll(struct owed_watch *w) {
         char resolved[PATH_MAX];
         owed_app_t *app = owed_app_get();
         if (owed_watch_resolve_current(resolved, sizeof(resolved)) == 0) {
-            if (!app || strcmp(resolved, app->source_path) != 0) {
+            if (!app || strcmp(resolved, *app->loop_still ? app->loop_still : app->source_path) != 0) {
                 OWE_INFO("background symlink now points at %s", resolved);
                 owed_app_on_background_changed(resolved);
             }

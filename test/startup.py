@@ -8,7 +8,7 @@ import sys
 import tempfile
 import time
 
-from daemon import MOCK, call
+from daemon import MOCK, call, read_commands
 
 binary = Path(sys.argv[1]).resolve()
 
@@ -57,9 +57,13 @@ for selected, intro, then in cases:
         log_path = root / 'daemon.log'
         commands = root / 'commands.jsonl'
         shell_log = root / 'shell.log'
+        if then == 'request':
+            (root / 'intro@32x9.mp4').write_bytes(b'wide')
+        if intro == 'missing.mp4':
+            (root / 'missing@32x9.mp4').write_bytes(b'wide')
 
         def sent():
-            return [json.loads(line) for line in commands.read_text().splitlines()] if commands.exists() else []
+            return read_commands(commands)
 
         def shell_calls():
             return shell_log.read_text().splitlines() if shell_log.exists() else []
@@ -79,6 +83,8 @@ for selected, intro, then in cases:
                     assert not any(command['cmd'] == 'intro-start' for command in sent()), sent()
                     assert not shell_calls(), shell_calls()
                     if then == 'request':
+                        assert Path(loads[0]['path']).samefile(root / intro), loads
+                        assert Path(loads[0]['panorama']).samefile(root / 'intro@32x9.mp4'), loads
                         reply = call(root / 'owe/owed.sock', 'intro', path=str(root / intro), start='first-frame')
                         assert reply['status'] == 'ok', reply
                         # The shell's cover hides the login, so the shell lets go of its
@@ -165,6 +171,91 @@ for selected, intro, then in cases:
                 (root / 'release').touch()
                 process.terminate()
                 process.wait(timeout=8)
+
+# A staged theme may move or be copied before the shell asks for its intro.
+# Only an unchanged pair can resume the prepared decoder.
+with tempfile.TemporaryDirectory(prefix='owe-start-') as directory:
+    root, env = stage(directory, 'still.png', '#!/bin/sh\nexit 0\n')
+    sock = root / 'owe/owed.sock'
+    commands = root / 'commands.jsonl'
+    log_path = root / 'daemon.log'
+    with log_path.open('w') as log:
+        process = subprocess.Popen([str(root / 'owed')], env=env, stdout=log, stderr=log)
+        try:
+            wait(lambda: sock.exists(), 4, lambda: log_path.read_text())
+            def intro_loads():
+                return [cmd for cmd in read_commands(commands) if cmd['cmd'] == 'load']
+
+            for case in ('rename', 'copy', 'different-copy', 'replace', 'edit', 'remove', 'add', 'fifo', 'reprepare'):
+                staged = root / case / 'staged/intros'
+                staged.mkdir(parents=True)
+                clip = staged / 'blue "sky".mp4'
+                wide = staged / 'blue "sky"@32x9.mp4'
+                clip.write_bytes(b'clip')
+                if case == 'fifo':
+                    os.mkfifo(wide)
+                elif case != 'add':
+                    wide.write_bytes(b'wide')
+                assert call(sock, 'intro-prepare', path=str(clip))['status'] == 'ok', log_path.read_text()
+                loads = intro_loads()
+                prepared = loads[-1]
+                assert prepared.get('prepare') and prepared.get('mute'), prepared
+                assert ('panorama' in prepared) == (case not in ('add', 'fifo')), prepared
+                live = root / case / 'live/intros'
+                if case in ('copy', 'different-copy', 'reprepare'):
+                    shutil.copytree(staged, live)
+                else:
+                    staged.parent.rename(live.parent)
+                clip = live / clip.name
+                wide = live / wide.name
+                pinned = {}
+                for field, file in (('path', clip), ('panorama', wide)):
+                    if field not in prepared:
+                        continue
+                    fd = Path(prepared[field])
+                    assert fd.parent == Path(f'/proc/{process.pid}/fd'), prepared
+                    assert fd.read_bytes() == file.read_bytes(), prepared
+                    pinned[fd] = fd.stat()
+                if case in ('different-copy', 'add', 'reprepare'):
+                    wide.write_bytes(b'edit')
+                elif case == 'replace':
+                    (live / 'next').write_bytes(b'edit')
+                    (live / 'next').replace(wide)
+                elif case == 'edit':
+                    before = wide.stat()
+                    wide.write_bytes(b'edit')
+                    os.utime(wide, ns=(before.st_atime_ns, before.st_mtime_ns + 1000000000))
+                elif case == 'remove':
+                    wide.unlink()
+
+                if case == 'reprepare':
+                    assert call(sock, 'intro-prepare', path=str(clip))['status'] == 'ok'
+                    fresh = intro_loads()
+                    assert len(fresh) == len(loads) + 1 and fresh[-1].get('prepare'), fresh
+                    assert Path(fresh[-1]['panorama']).samefile(wide), fresh
+                    loads = fresh
+                reply = call(sock, 'intro', path=str(clip), start='first-frame')
+                assert reply['status'] == 'ok', (case, reply)
+                assert call(sock, 'intro-wait-shown').get('shown'), (case, log_path.read_text())
+                latest = intro_loads()
+                if case in ('rename', 'copy', 'fifo', 'reprepare'):
+                    assert latest == loads, (case, latest)
+                else:
+                    direct = latest[-1]
+                    assert len(latest) == len(loads) + 1 and direct.get('once') and direct['path'] == str(clip), (case, latest)
+                    if case == 'remove':
+                        assert 'panorama' not in direct, direct
+                    else:
+                        assert direct.get('panorama') == str(wide), (case, direct)
+                for fd, saved in pinned.items():
+                    try:
+                        assert not os.path.samestat(fd.stat(), saved), (case, fd)
+                    except FileNotFoundError:
+                        pass
+                assert call(sock, 'intro-stop')['status'] == 'ok'
+        finally:
+            process.terminate()
+            process.wait(timeout=8)
 
 # At login owed can start before the shell answers: first the shell is not
 # running, then it is busy loading and calls time out after they went out. The
