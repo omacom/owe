@@ -196,6 +196,39 @@ static void test_shell_reply_accepted(void) {
     CHECK(!owed_shell_reply_accepted("error"), "error is rejected");
 }
 
+static void test_shell_plugin_list_state(void) {
+    CHECK(owed_shell_plugin_list_state(
+              "[{\"id\":\"omarchy.bar\",\"enabled\":true,\"active\":true},"
+              "{\"id\":\"omarchy.background\",\"enabled\":true,\"active\":false}]") ==
+              OWE_SHELL_PLUGIN_ENABLED,
+          "enabled background plugin ignores false active field");
+    CHECK(owed_shell_plugin_list_state(
+              "[{\"id\":\"omarchy.background\",\"enabled\":false,\"active\":true}]") ==
+              OWE_SHELL_PLUGIN_DISABLED,
+          "disabled background plugin ignores true active field");
+    CHECK(owed_shell_plugin_list_state(
+              "[{\"id\":\"omarchy.background\",\"enabled\":false,\"active\":false}]") ==
+              OWE_SHELL_PLUGIN_DISABLED,
+          "disabled background plugin is reported disabled");
+    CHECK(owed_shell_plugin_list_state(
+              "[{\"id\":\"omarchy.background\",\"enabled\":true}]") ==
+              OWE_SHELL_PLUGIN_ENABLED,
+          "enabled background plugin without active field is enabled");
+    CHECK(owed_shell_plugin_list_state("[]") == OWE_SHELL_PLUGIN_DISABLED,
+          "empty plugin list reports disabled");
+    CHECK(owed_shell_plugin_list_state("[{\"id\":\"omarchy.bar\",\"enabled\":true}]") ==
+              OWE_SHELL_PLUGIN_DISABLED,
+          "missing background plugin reports disabled");
+    CHECK(owed_shell_plugin_list_state("") == OWE_SHELL_PLUGIN_UNKNOWN,
+          "empty output is unknown");
+    CHECK(owed_shell_plugin_list_state(NULL) == OWE_SHELL_PLUGIN_UNKNOWN,
+          "null output is unknown");
+    CHECK(owed_shell_plugin_list_state("not json") == OWE_SHELL_PLUGIN_UNKNOWN,
+          "non-json output is unknown");
+    CHECK(owed_shell_plugin_list_state("{\"enabled\":true}") == OWE_SHELL_PLUGIN_UNKNOWN,
+          "non-array json is unknown");
+}
+
 int main(void) {
     test_kind();
     test_trim();
@@ -205,6 +238,7 @@ int main(void) {
     test_loops_mode();
     test_theme_loop_for();
     test_shell_reply_accepted();
+    test_shell_plugin_list_state();
     if (failures == 0) {
         printf("all unit tests passed\n");
         return 0;
