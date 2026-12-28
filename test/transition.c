@@ -206,15 +206,21 @@ static void await_position(double target) {
     while (owe_mpv_time_pos(app.mpv) <= target && now_ms() < deadline) tick();
 }
 
-static void command(const char *line) {
+static char reply[8192];
+
+static bool request(const char *line) {
     CHECK(owe_ipc_send_line(client, line) == 0);
     struct pollfd pfd = {.fd = client, .events = POLLIN};
     int64_t deadline = now_ms() + 5000;
     while (poll(&pfd, 1, 0) == 0 && now_ms() < deadline) tick();
-    char reply[8192];
     CHECK(owe_ipc_recv_line(client, reply, sizeof(reply)) == 0);
-    if (!strstr(reply, "\"status\":\"ok\"")) fprintf(stderr, "command %s: %s\n", line, reply);
-    CHECK(strstr(reply, "\"status\":\"ok\""));
+    return strstr(reply, "\"status\":\"ok\"") != NULL;
+}
+
+static void command(const char *line) {
+    bool ok = request(line);
+    if (!ok) fprintf(stderr, "command %s: %s\n", line, reply);
+    CHECK(ok);
 }
 
 static void still(void) {
@@ -680,6 +686,18 @@ int main(void) {
     await_position(0.1);
     verify(app.intro && !app.preparing && !owe_mpv_is_paused(app.mpv) && outputs[0].swaps > swaps,
            "starting a prepared intro resumes moving video on the existing renderer");
+    /* Omarchy's shell reads these through owe render-status to lift its cover. */
+    command("{\"cmd\":\"status\"}");
+    {
+        yyjson_doc *doc = yyjson_read(reply, strlen(reply), 0);
+        yyjson_val *status = yyjson_doc_get_root(doc);
+        verify(yyjson_equals_str(yyjson_obj_get(status, "kind"), "video") &&
+               yyjson_is_true(yyjson_obj_get(status, "ready")) &&
+               yyjson_is_false(yyjson_obj_get(status, "has_transition")) &&
+               yyjson_get_num(yyjson_obj_get(status, "time_pos")) > 0,
+               "status describes a playing intro in the fields the shell reads");
+        yyjson_doc_free(doc);
+    }
     {
         char snapshot[256], magic[3];
         int w, h, max;
@@ -710,6 +728,8 @@ int main(void) {
     run_ms(100);
     verify(!owe_mpv_has_video(app.mpv) && !owe_still_has_image(app.still) && outputs[0].swaps == swaps,
            "parking unloads decoded media without presenting black");
+    snprintf(line, sizeof(line), "{\"cmd\":\"snapshot\",\"path\":\"%s/none.ppm\"}", root);
+    verify(!request(line), "a snapshot is refused while no video is on screen");
 
     /* A 90-degree rotated landscape clip (128x72 coded) must snapshot at its
      * post-rotation portrait dimensions (72x128) on mixed-orientation outputs. */
