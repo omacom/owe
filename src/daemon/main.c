@@ -107,6 +107,10 @@ static int g_crash_count;
 /* The file last sent to the renderer, until it is ready or fails. Set before
  * the send, so a renderer that dies before it answers counts too. */
 static char g_load_path[PATH_MAX];
+/* Whether that file is the battery poster of the background, decided when it
+ * is sent: the laptop may be plugged in again before the renderer is back. */
+static bool g_load_poster;
+static bool g_crash_poster;
 /* A death was counted and its replacement renderer has not come up yet. It
  * may come up after the start wait, through poll_late_renderer. */
 static bool g_death_pending;
@@ -134,17 +138,24 @@ static int load_if_needed(const char *path, const char *kind) {
         return 0;
     }
     copy_path(g_load_path, sizeof(g_load_path), path);
-    if (owed_supervisor_load(app->supervisor, path, kind,
-                             strcmp(kind, "video") == 0 ? app->transition_from : NULL,
-                             app->handoff_pending) != 0) {
+    g_load_poster = strcmp(kind, "still") == 0 && battery_poster_active() &&
+                    strcmp(path, app->source_path) != 0;
+    int sent = owed_supervisor_load(app->supervisor, path, kind,
+                                    strcmp(kind, "video") == 0 ? app->transition_from : NULL,
+                                    app->handoff_pending);
+    if (sent != 0) {
         OWE_ERROR("renderer load failed: %s", path);
         /* The renderer keeps its previous media after a rejected load, so
          * loaded_path stays as the last successful media to keep policy in
          * control of what is playing. */
-        char *failed = strcmp(kind, "still") == 0 && battery_poster_active() &&
-                       strcmp(path, app->source_path) != 0
-                           ? app->poster_fail_path : app->fail_path;
-        copy_path(failed, sizeof(app->fail_path), app->source_path);
+        copy_path(g_load_poster ? app->poster_fail_path : app->fail_path,
+                  sizeof(app->fail_path), app->source_path);
+        /* A renderer that answered is not loading the file, so its death
+         * later is not this file's. One that did not answer may have died
+         * of it. */
+        if (sent == OWED_LOAD_REJECTED) {
+            g_load_path[0] = '\0';
+        }
         return -1;
     }
     /* Snapshot the media that already proved it plays. A video whose decode
@@ -356,6 +367,7 @@ static int switch_to_shell(void) {
     app->engine = OWE_ENGINE_SHELL;
     /* Nothing replaces a renderer that died before the shell took over. */
     g_death_pending = false;
+    g_load_path[0] = '\0';
     app->media_pending = false;
     app->media_ready = true;
     app->render_paused = -1;
@@ -447,6 +459,7 @@ static void cancel_handoff(const char *reason) {
     app->media_pending = false;
     app->loaded_path[0] = '\0';
     app->loaded_kind[0] = '\0';
+    g_load_path[0] = '\0';
     if (owed_render_is_alive(app->supervisor)) {
         owed_supervisor_stop(app->supervisor);
     }
@@ -1638,6 +1651,7 @@ static void note_renderer_death(void) {
         copy_path(g_crash_loaded, sizeof(g_crash_loaded), g_load_path);
         g_crash_count = 1;
     }
+    g_crash_poster = g_load_poster;
 }
 
 /* The renderer that replaces a dead one is up. After RENDER_CRASH_LIMIT
@@ -1650,10 +1664,8 @@ static void on_renderer_replaced(void) {
     g_death_pending = false;
     reset_after_restart();
     if (g_crash_count >= RENDER_CRASH_LIMIT && strcmp(g_crash_source, app->source_path) == 0) {
-        bool poster = battery_poster_active() && strcmp(g_crash_loaded, app->source_path) != 0 &&
-                      owe_kind_from_path(g_crash_loaded) == OWE_KIND_STILL;
         g_crash_count = 0;
-        copy_path(poster ? app->poster_fail_path : app->fail_path,
+        copy_path(g_crash_poster ? app->poster_fail_path : app->fail_path,
                   sizeof(app->fail_path), app->source_path);
         OWE_WARN("renderer died %d times loading %s, giving up on it",
                  RENDER_CRASH_LIMIT, g_crash_loaded);

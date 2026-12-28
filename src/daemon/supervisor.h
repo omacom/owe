@@ -20,6 +20,9 @@ void owed_supervisor_stop(struct owed_supervisor *s);
 
 int owed_supervisor_send(struct owed_supervisor *s, const char *line, char *reply,
                          unsigned long reply_len);
+/* Returns -1 when the renderer did not answer, which a renderer that died of
+ * the file does not either, and OWED_LOAD_REJECTED when it refused the load. */
+#define OWED_LOAD_REJECTED 1
 int owed_supervisor_load(struct owed_supervisor *s, const char *path, const char *kind,
                          const char *from, bool hold);
 int owed_supervisor_pause(struct owed_supervisor *s);

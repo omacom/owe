@@ -303,7 +303,7 @@ int owed_supervisor_load(struct owed_supervisor *s, const char *path, const char
     if (rc != 0) return -1;
     if (!owe_json_ok(reply)) {
         OWE_ERROR("renderer load rejected: %s", reply);
-        return -1;
+        return OWED_LOAD_REJECTED;
     }
     return 0;
 }
