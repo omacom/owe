@@ -10,6 +10,9 @@ ExecStart=/bin/bash -c 'exec %h/.local/bin/owed --prepare-intro "$("$$OMARCHY_PA
 # Only the daemon gets the stop signal, so it can hand the background back to
 # the shell before it stops the renderer itself.
 KillMode=mixed
+# A crashed or killed daemon could not hand the background back, so the shell
+# would keep its still hidden; owed --hand-back does that after an unclean stop.
+ExecStopPost=-%h/.local/bin/owed --hand-back
 Restart=on-failure
 RestartSec=2
 

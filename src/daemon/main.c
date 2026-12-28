@@ -1878,11 +1878,39 @@ static bool every_ms(int64_t *last_ms, int interval_ms) {
     return false;
 }
 
+/* Run as the unit's ExecStopPost. An owed that crashed or was killed never
+ * gave the background back to the shell, which then keeps its still hidden
+ * and the desktop stays empty until owed runs again. Only a daemon that
+ * exited by itself after a successful stop handed it back already: systemd
+ * also counts a SIGHUP death as success, and owed does not handle SIGHUP.
+ * A start that failed because another owed holds the lock leaves that
+ * daemon's background alone. */
+static int hand_back_after_stop(const char *lock_path) {
+    const char *result = getenv("SERVICE_RESULT");
+    const char *code = getenv("EXIT_CODE");
+    int fd;
+    if (result && strcmp(result, "success") == 0 && code && strcmp(code, "exited") == 0) {
+        return 0;
+    }
+    fd = open(lock_path, O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+    if (fd >= 0 && flock(fd, LOCK_EX | LOCK_NB) != 0) {
+        OWE_INFO("another owed is running, it keeps the background");
+        close(fd);
+        return 0;
+    }
+    OWE_WARN("owed stopped (%s, %s), giving the background back to the shell",
+             result ? result : "no service result", code ? code : "no exit code");
+    int rc = owed_shell_plugin_set(true) == 0 ? 0 : 1;
+    if (fd >= 0) close(fd);
+    return rc;
+}
+
 static void usage(const char *argv0) {
     fprintf(stderr,
             "Usage: %s [options]\n"
             "  --socket PATH   IPC socket path (default: $XDG_RUNTIME_DIR/owe/owed.sock)\n"
             "  --prepare-intro PATH  Prepare a login intro before the shell handoff\n"
+            "  --hand-back     Give the background back to the shell after owed stopped\n"
             "  --verbose       Enable debug logging\n"
             "  --help          Show this help\n",
             argv0);
@@ -1895,6 +1923,7 @@ int main(int argc, char **argv) {
     char runtime[PATH_MAX];
     bool verbose = false;
     const char *startup_intro = NULL;
+    bool hand_back = false;
     bool blocklisted = false;
     int64_t tick_ms = 0;
     int i;
@@ -1909,6 +1938,8 @@ int main(int argc, char **argv) {
             snprintf(socket_path, sizeof(socket_path), "%s", argv[++i]);
         } else if (strcmp(argv[i], "--prepare-intro") == 0 && i + 1 < argc) {
             startup_intro = argv[++i];
+        } else if (strcmp(argv[i], "--hand-back") == 0) {
+            hand_back = true;
         } else if (strcmp(argv[i], "--verbose") == 0 || strcmp(argv[i], "-v") == 0) {
             verbose = true;
         } else if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
@@ -1928,6 +1959,9 @@ int main(int argc, char **argv) {
     snprintf(lock_path, sizeof(lock_path), "%s/owe", runtime);
     owe_mkdir_p(lock_path);
     snprintf(lock_path, sizeof(lock_path), "%s/owe/owed.lock", runtime);
+    if (hand_back) {
+        return hand_back_after_stop(lock_path);
+    }
     g_lock_fd = open(lock_path, O_CREAT | O_RDWR | O_CLOEXEC, 0600);
     if (g_lock_fd < 0 || flock(g_lock_fd, LOCK_EX | LOCK_NB) != 0) {
         fprintf(stderr, "owed: another instance is already running\n");
