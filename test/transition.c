@@ -1,3 +1,4 @@
+#include <fcntl.h>
 #include <stdbool.h>
 #include <epoxy/gl.h>
 #include <EGL/egl.h>
@@ -705,6 +706,331 @@ int main(void) {
     }
     await_eof();
     verify(owe_mpv_eof(app.mpv), "a prepared intro plays once rather than looping");
+
+    /* A theme intro with a matching theme loop chains directly into the loop
+     * in one EDL: its last frame runs straight into the loop's first frame
+     * without a held still or dark flash, and the loop never replays the intro. */
+    {
+        char intro_clip[256], loop_clip[256], corrupt_loop[256], log[1024];
+        snprintf(intro_clip, sizeof(intro_clip), "%s/intro-seam.mp4", root);
+        snprintf(loop_clip, sizeof(loop_clip), "%s/loop-seam.mp4", root);
+        snprintf(corrupt_loop, sizeof(corrupt_loop), "%s/loop-corrupt.mp4", root);
+        char *mk_intro[] = {"ffmpeg", "-v", "error", "-f", "lavfi", "-i",
+                            "color=red:s=128x72:r=10:d=0.4[a];color=green:s=128x72:r=10:d=0.1[b];[a][b]concat=n=2",
+                            "-c:v", "libx264", "-threads", "1", "-pix_fmt", "yuv420p", intro_clip, NULL};
+        char *mk_loop[] = {"ffmpeg", "-v", "error", "-f", "lavfi", "-i",
+                           "color=blue:s=128x72:r=10:d=0.1[a];color=yellow:s=128x72:r=10:d=0.4[b];[a][b]concat=n=2",
+                           "-c:v", "libx264", "-threads", "1", "-pix_fmt", "yuv420p", loop_clip, NULL};
+        CHECK(owe_spawn_capture("ffmpeg", mk_intro, log, sizeof(log), 10000) == 0);
+        CHECK(owe_spawn_capture("ffmpeg", mk_loop, log, sizeof(log), 10000) == 0);
+
+        snprintf(line, sizeof(line),
+                 "{\"cmd\":\"load\",\"path\":\"%s\",\"kind\":\"video\",\"once\":true,\"mute\":true,\"next\":\"%s\"}",
+                 intro_clip, loop_clip);
+        command(line);
+        await_video();
+        char colour[512];
+        int length[512], runs = 0;
+        bool saw_dark = false;
+        bool saw_red_after_loop = false;
+        bool saw_intro_red = false;
+        bool entered_loop = false;
+        int64_t chain_deadline = now_ms() + 8000;
+        while (runs < 500 && now_ms() < chain_deadline) {
+            tick();
+            unsigned char r = samples[0][0], g = samples[0][1], b = samples[0][2];
+            char c = r > 150 && g > 150 && b < 100 ? 'y' :
+                     r > 150 && g < 100 && b < 100 ? 'r' :
+                     g > 80 && r < 100 && b < 100 ? 'g' :
+                     b > 150 && r < 100 && g < 100 ? 'b' : '?';
+            if (r + g + b < 80) saw_dark = true;
+            if (c == 'r') saw_intro_red = true;
+            if (saw_intro_red && (c == 'b' || c == 'y')) entered_loop = true;
+            if (entered_loop && c == 'r') saw_red_after_loop = true;
+            if (runs > 0 && colour[runs - 1] == c) length[runs - 1]++;
+            else { colour[runs] = c; length[runs] = 1; runs++; }
+            if (runs >= 5 && colour[runs - 1] == 'y' && colour[runs - 2] == 'b' &&
+                colour[runs - 3] == 'y' && colour[runs - 4] == 'b') break;
+        }
+        int seam_idx = -1;
+        for (int k = 1; k + 1 < runs; k++) {
+            if (colour[k - 1] == 'r' && colour[k] == 'g' && colour[k + 1] == 'b') {
+                seam_idx = k;
+                break;
+            }
+        }
+        bool seam_smooth = seam_idx > 0 && length[seam_idx] >= 1 &&
+                           length[seam_idx + 1] >= 1 &&
+                           length[seam_idx] <= length[seam_idx + 1] * 3 + 2;
+        printf("Chained intro->loop seam: idx=%d green=%d blue=%d runs=%d app.intro=%d path=%s pos=%.3f\n",
+               seam_idx, seam_idx > 0 ? length[seam_idx] : 0,
+               seam_idx > 0 ? length[seam_idx + 1] : 0, runs, app.intro, app.current_path,
+               owe_mpv_time_pos(app.mpv));
+        verify(seam_smooth && !saw_dark && !saw_red_after_loop,
+               "a chained intro flows directly from its last frame into the loop without a held frame or replay");
+        verify(!app.intro && strcmp(app.current_path, loop_clip) == 0 &&
+               owe_mpv_ready(app.mpv) && !owe_mpv_eof(app.mpv) &&
+               owe_mpv_time_pos(app.mpv) >= 0.0 && owe_mpv_time_pos(app.mpv) < 0.6,
+               "chained handoff updates renderer state and folds loop position into one copy");
+        {
+            char *option = mpv_get_property_string(app.mpv->handle, "title");
+            verify(option && strcmp(option, "owe") == 0 && !strstr(option, "${"),
+                   "a chained intro-to-loop EDL keeps mpv's constant window title");
+            mpv_free(option);
+        }
+
+        /* Seek to the last copy of playlist item 0 and verify it advances to
+         * playlist item 1 (the pure-loop EDL) without replaying the intro, then
+         * seek to the end of item 1 and verify loop-file=inf repeats the loop
+         * with time_pos folded into one copy. */
+        {
+            char pos_arg[64];
+            double tail0 = app.mpv->intro_length + app.mpv->copy_length * (app.mpv->repeats - 1) + 0.1;
+            snprintf(pos_arg, sizeof(pos_arg), "%.3f", tail0);
+            const char *seek0[] = {"seek", pos_arg, "absolute", NULL};
+            CHECK(mpv_command(app.mpv->handle, seek0) >= 0);
+            bool reached_item1 = false;
+            bool replayed_intro = false;
+            int64_t wrap_deadline = now_ms() + 8000;
+            while (now_ms() < wrap_deadline) {
+                tick();
+                unsigned char r = samples[0][0], g = samples[0][1], b = samples[0][2];
+                if (r > 150 && g < 100 && b < 100) replayed_intro = true;
+                if (app.mpv->playlist_pos == 1 && owe_mpv_ready(app.mpv) &&
+                    app.mpv->intro_length == 0.0) {
+                    reached_item1 = true;
+                    break;
+                }
+            }
+            verify(reached_item1 && !replayed_intro && !app.intro && !owe_mpv_eof(app.mpv) &&
+                   strcmp(app.current_path, loop_clip) == 0 &&
+                   owe_mpv_time_pos(app.mpv) >= 0.0 && owe_mpv_time_pos(app.mpv) < 0.6,
+                   "chained playback advances to the pure-loop playlist item without replaying the intro");
+
+            double tail1 = app.mpv->copy_length * (app.mpv->repeats - 1) + 0.1;
+            snprintf(pos_arg, sizeof(pos_arg), "%.3f", tail1);
+            const char *seek1[] = {"seek", pos_arg, "absolute", NULL};
+            CHECK(mpv_command(app.mpv->handle, seek1) >= 0);
+            bool wrapped_item1 = false;
+            int64_t repeat_deadline = now_ms() + 8000;
+            while (now_ms() < repeat_deadline) {
+                tick();
+                unsigned char r = samples[0][0], g = samples[0][1], b = samples[0][2];
+                if (r > 150 && g < 100 && b < 100) replayed_intro = true;
+                double raw = -1.0;
+                if (mpv_get_property(app.mpv->handle, "time-pos", MPV_FORMAT_DOUBLE, &raw) >= 0 &&
+                    raw >= 0.0 && raw < app.mpv->copy_length * 2.0) {
+                    wrapped_item1 = true;
+                    break;
+                }
+            }
+            verify(wrapped_item1 && !replayed_intro && !owe_mpv_eof(app.mpv) &&
+                   owe_mpv_ready(app.mpv) && app.mpv->playlist_pos == 1 &&
+                   owe_mpv_time_pos(app.mpv) >= 0.0 && owe_mpv_time_pos(app.mpv) < 0.6,
+                   "the pure-loop playlist item repeats indefinitely without replaying the intro");
+        }
+
+        /* A prepared login intro with a chained loop stays paused offscreen,
+         * then plays straight through into the loop on intro-start. */
+        command("{\"cmd\":\"park\"}");
+        swaps = outputs[0].swaps;
+        snprintf(line, sizeof(line),
+                 "{\"cmd\":\"load\",\"path\":\"%s\",\"kind\":\"video\",\"prepare\":true,\"mute\":true,\"next\":\"%s\"}",
+                 intro_clip, loop_clip);
+        command(line);
+        await_video();
+        run_ms(150);
+        verify(app.preparing && owe_mpv_is_paused(app.mpv) && outputs[0].swaps == swaps,
+               "a prepared chained intro stays paused offscreen");
+        command("{\"cmd\":\"intro-start\"}");
+        int64_t prep_deadline = now_ms() + 8000;
+        while ((app.intro || strcmp(app.current_path, loop_clip) != 0) && now_ms() < prep_deadline) tick();
+        verify(!app.intro && strcmp(app.current_path, loop_clip) == 0 &&
+               owe_mpv_ready(app.mpv) && !owe_mpv_eof(app.mpv) && outputs[0].swaps > swaps,
+               "a prepared chained intro hands off directly into its loop after intro-start");
+
+        /* A theme switch renames the loop between preparing and starting. The
+         * loop plays under its new name, in the later playlist item too. */
+        {
+            char moved_loop[sizeof(loop_clip) + 8], pos_arg[64], fd_path[64];
+            command("{\"cmd\":\"park\"}");
+            int loop_fd = open(loop_clip, O_RDONLY | O_CLOEXEC);
+            CHECK(loop_fd >= 0);
+            snprintf(fd_path, sizeof(fd_path), "/proc/self/fd/%d", loop_fd);
+            snprintf(line, sizeof(line),
+                     "{\"cmd\":\"load\",\"path\":\"%s\",\"kind\":\"video\",\"prepare\":true,\"mute\":true,\"next\":\"%s\"}",
+                     intro_clip, fd_path);
+            command(line);
+            /* Rename immediately after load, before the decoder reaches ready,
+             * matching a theme switch that moves its staged directory right
+             * after owe intro-prepare returns. */
+            snprintf(moved_loop, sizeof(moved_loop), "%s.moved", loop_clip);
+            CHECK(rename(loop_clip, moved_loop) == 0);
+            await_video();
+            snprintf(line, sizeof(line), "{\"cmd\":\"intro-start\",\"next\":\"%s\"}", moved_loop);
+            command(line);
+            close(loop_fd);
+            int64_t moved_deadline = now_ms() + 8000;
+            while ((app.intro || strcmp(app.current_path, moved_loop) != 0) && now_ms() < moved_deadline) tick();
+            bool followed = !app.intro && strcmp(app.current_path, moved_loop) == 0;
+            snprintf(pos_arg, sizeof(pos_arg), "%.3f",
+                     app.mpv->intro_length + app.mpv->copy_length * (app.mpv->repeats - 1) + 0.1);
+            const char *seek[] = {"seek", pos_arg, "absolute", NULL};
+            CHECK(mpv_command(app.mpv->handle, seek) >= 0);
+            moved_deadline = now_ms() + 8000;
+            while (!(app.mpv->playlist_pos == 1 && owe_mpv_ready(app.mpv) && app.mpv->intro_length == 0.0) &&
+                   now_ms() < moved_deadline) tick();
+            verify(followed && app.mpv->playlist_pos == 1 && owe_mpv_ready(app.mpv) && !*app.mpv->error,
+                   "a loop renamed after its intro was prepared still follows it and repeats");
+            CHECK(rename(moved_loop, loop_clip) == 0);
+        }
+
+        /* A chained loop whose container header is valid but whose video frames
+         * are corrupt still lets the intro play, then reports EOF + next_failed. */
+        FILE *in = fopen(loop_clip, "rb");
+        CHECK(in);
+        CHECK(fseek(in, 0, SEEK_END) == 0);
+        long sz = ftell(in);
+        CHECK(sz > 64);
+        rewind(in);
+        unsigned char *buf = malloc((size_t)sz);
+        CHECK(buf && fread(buf, 1, (size_t)sz, in) == (size_t)sz);
+        fclose(in);
+        for (long i = 4; i + 4 < sz; i++) {
+            if (memcmp(buf + i, "mdat", 4) == 0) {
+                unsigned msize = ((unsigned)buf[i - 4] << 24) | ((unsigned)buf[i - 3] << 16) |
+                                 ((unsigned)buf[i - 2] << 8) | (unsigned)buf[i - 1];
+                for (unsigned j = 4; j < msize && i + (long)j < sz; j++) buf[i + (long)j] = 0;
+                break;
+            }
+        }
+        FILE *out = fopen(corrupt_loop, "wb");
+        CHECK(out && fwrite(buf, 1, (size_t)sz, out) == (size_t)sz && fclose(out) == 0);
+        free(buf);
+        snprintf(line, sizeof(line),
+                 "{\"cmd\":\"load\",\"path\":\"%s\",\"kind\":\"video\",\"once\":true,\"mute\":true,\"next\":\"%s\"}",
+                 intro_clip, corrupt_loop);
+        command(line);
+        await_eof();
+        verify(owe_mpv_eof(app.mpv) && owe_mpv_next_failed(app.mpv) && app.intro &&
+               strcmp(app.current_path, intro_clip) == 0,
+               "a corrupt chained loop still finishes the intro and reports next_failed");
+
+        /* Internal source chapters in an intro MP4 or MKV must not trigger an
+         * early switch to the loop (even when the loop also has a chapter at 0
+         * or fails to decode any frames). */
+        {
+            char intro_meta[256], loop_meta[256], intro_ch_mp4[256], intro_ch_mkv[256], loop_ch_mp4[256];
+            snprintf(intro_meta, sizeof(intro_meta), "%s/intro-chapters.txt", root);
+            snprintf(loop_meta, sizeof(loop_meta), "%s/loop-chapters.txt", root);
+            snprintf(intro_ch_mp4, sizeof(intro_ch_mp4), "%s/intro-chapters.mp4", root);
+            snprintf(intro_ch_mkv, sizeof(intro_ch_mkv), "%s/intro-chapters.mkv", root);
+            snprintf(loop_ch_mp4, sizeof(loop_ch_mp4), "%s/loop-chapters.mp4", root);
+            FILE *mf = fopen(intro_meta, "wb");
+            CHECK(mf);
+            fputs(";FFMETADATA1\n"
+                  "[CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=200\ntitle=Start\n"
+                  "[CHAPTER]\nTIMEBASE=1/1000\nSTART=200\nEND=400\ntitle=Mid\n"
+                  "[CHAPTER]\nTIMEBASE=1/1000\nSTART=400\nEND=500\ntitle=End\n",
+                  mf);
+            CHECK(fclose(mf) == 0);
+            mf = fopen(loop_meta, "wb");
+            CHECK(mf);
+            fputs(";FFMETADATA1\n"
+                  "[CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=250\ntitle=Loop Start\n"
+                  "[CHAPTER]\nTIMEBASE=1/1000\nSTART=250\nEND=500\ntitle=Loop Mid\n",
+                  mf);
+            CHECK(fclose(mf) == 0);
+
+            char *mk_ch_mp4[] = {
+                "ffmpeg", "-v", "error", "-f", "lavfi", "-i",
+                "color=red:s=128x72:r=10:d=0.4[a];color=green:s=128x72:r=10:d=0.1[b];[a][b]concat=n=2",
+                "-f", "ffmetadata", "-i", intro_meta, "-map", "0:v", "-map_chapters", "1",
+                "-c:v", "libx264", "-threads", "1", "-pix_fmt", "yuv420p", intro_ch_mp4, NULL
+            };
+            char *mk_ch_mkv[] = {
+                "ffmpeg", "-v", "error", "-f", "lavfi", "-i",
+                "color=red:s=128x72:r=10:d=0.4[a];color=green:s=128x72:r=10:d=0.1[b];[a][b]concat=n=2",
+                "-f", "ffmetadata", "-i", intro_meta, "-map", "0:v", "-map_chapters", "1",
+                "-c:v", "libx264", "-threads", "1", "-pix_fmt", "yuv420p", intro_ch_mkv, NULL
+            };
+            char *mk_loop_ch[] = {
+                "ffmpeg", "-v", "error", "-f", "lavfi", "-i",
+                "color=blue:s=128x72:r=10:d=0.1[a];color=yellow:s=128x72:r=10:d=0.4[b];[a][b]concat=n=2",
+                "-f", "ffmetadata", "-i", loop_meta, "-map", "0:v", "-map_chapters", "1",
+                "-c:v", "libx264", "-threads", "1", "-pix_fmt", "yuv420p", loop_ch_mp4, NULL
+            };
+            CHECK(owe_spawn_capture("ffmpeg", mk_ch_mp4, log, sizeof(log), 10000) == 0);
+            CHECK(owe_spawn_capture("ffmpeg", mk_ch_mkv, log, sizeof(log), 10000) == 0);
+            CHECK(owe_spawn_capture("ffmpeg", mk_loop_ch, log, sizeof(log), 10000) == 0);
+
+            const char *chapter_intros[] = {intro_ch_mp4, intro_ch_mkv};
+            const char *chapter_labels[] = {
+                "an MP4 intro with internal chapters hands off only when the loop segment begins",
+                "an MKV intro with internal chapters hands off only when the loop segment begins",
+            };
+            for (int ci = 0; ci < 2; ci++) {
+                snprintf(line, sizeof(line),
+                         "{\"cmd\":\"load\",\"path\":\"%s\",\"kind\":\"video\",\"once\":true,\"mute\":true,\"next\":\"%s\"}",
+                         chapter_intros[ci], loop_ch_mp4);
+                command(line);
+                await_video();
+                bool early_handoff = false;
+                bool saw_mid_chapter_as_intro = false;
+                bool handed_off = false;
+                int64_t ch_deadline = now_ms() + 8000;
+                while (now_ms() < ch_deadline) {
+                    tick();
+                    unsigned char r = samples[0][0], g = samples[0][1], b = samples[0][2];
+                    bool is_intro_color = (r > 150 && g < 100 && b < 100) ||
+                                          (g > 80 && r < 100 && b < 100);
+                    if (app.intro && app.mpv->loop_chapter > 1 &&
+                        app.mpv->chapter >= 1 && app.mpv->chapter < app.mpv->loop_chapter) {
+                        saw_mid_chapter_as_intro = true;
+                    }
+                    if (!app.intro && is_intro_color) early_handoff = true;
+                    if (!app.intro && strcmp(app.current_path, loop_ch_mp4) == 0 &&
+                        ((b > 150 && r < 100 && g < 100) || (r > 150 && g > 150 && b < 100))) {
+                        handed_off = true;
+                        break;
+                    }
+                }
+                verify(handed_off && !early_handoff && saw_mid_chapter_as_intro &&
+                       app.mpv->loop_chapter > 1 && !owe_mpv_eof(app.mpv) &&
+                       owe_mpv_time_pos(app.mpv) >= 0.0 && owe_mpv_time_pos(app.mpv) < 0.6,
+                       chapter_labels[ci]);
+            }
+
+            snprintf(line, sizeof(line),
+                     "{\"cmd\":\"load\",\"path\":\"%s\",\"kind\":\"video\",\"once\":true,\"mute\":true,\"next\":\"%s\"}",
+                     intro_ch_mp4, corrupt_loop);
+            command(line);
+            await_eof();
+            verify(owe_mpv_eof(app.mpv) && owe_mpv_next_failed(app.mpv) && app.intro &&
+                   app.mpv->loop_chapter > 1 && strcmp(app.current_path, intro_ch_mp4) == 0,
+                   "an intro with internal chapters and a corrupt loop still reports next_failed");
+
+            unlink(intro_meta);
+            unlink(loop_meta);
+            unlink(intro_ch_mp4);
+            unlink(intro_ch_mkv);
+            unlink(loop_ch_mp4);
+        }
+
+        /* An unreadable optional next loop never rejects the intro load. */
+        snprintf(line, sizeof(line),
+                 "{\"cmd\":\"load\",\"path\":\"%s\",\"kind\":\"video\",\"once\":true,\"mute\":true,\"next\":\"/no-such-owe-loop.mp4\"}",
+                 intro_clip);
+        command(line);
+        await_eof();
+        verify(owe_mpv_eof(app.mpv) && !owe_mpv_next_failed(app.mpv) && app.intro,
+               "an unavailable optional next loop falls back to a normal one-shot intro");
+
+        unlink(intro_clip);
+        unlink(loop_clip);
+        unlink(corrupt_loop);
+    }
+
     command("{\"cmd\":\"park\"}");
     swaps = outputs[0].swaps;
     run_ms(100);
