@@ -188,10 +188,7 @@ static const char *default_hwdec_interop(const char *vendor, const char *rendere
  * and AMD so a failed driver init never falls over to another GPU's node. */
 static const char *default_vaapi_device(const char *vendor, const char *renderer,
                                         const char *hwdec_override, const char *render_node) {
-    const char *hwdec = (hwdec_override && *hwdec_override)
-                            ? hwdec_override
-                            : default_hwdec(vendor, renderer, render_node);
-    if (strcmp(hwdec, "no") == 0) return NULL;
+    if (hwdec_override && strcmp(hwdec_override, "no") == 0) return NULL;
     if (!vaapi_interop_only(vendor, renderer)) return NULL;
     return (render_node && *render_node) ? render_node : NULL;
 }
@@ -316,8 +313,7 @@ struct owe_mpv *owe_mpv_new(struct owe_wayland *wl) {
     }
     mpv_request_log_messages(m->handle, "warn");
     set_opt(m->handle, "vo", "libmpv");
-    owe_app_t *app = owe_app_get();
-    const char *render_node = (app && app->egl) ? owe_egl_render_node(app->egl) : NULL;
+    const char *render_node = owe_egl_render_node(owe_app_get()->egl);
     const char *hwdec_override = getenv("OWE_HWDEC");
     set_opt(m->handle, "hwdec",
             hwdec_override && *hwdec_override
