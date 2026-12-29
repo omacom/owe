@@ -151,12 +151,19 @@ static bool nouveau_gl(const char *vendor, const char *renderer) {
 /* auto-safe tries Vulkan and NVDEC before VA-API, and their copy modes after
  * it. On Intel and AMD only VA-API decodes on the GPU that renders, so a
  * failed VA-API fell through to nvdec-copy, which wakes the NVIDIA GPU of a
- * hybrid laptop. On NVIDIA's proprietary driver, NVDEC uses CUDA directly
- * without going through libva-nvidia-driver (which can also keep the GPU
- * pinned in P2 while parked). Nouveau's VA-API driver crashes the renderer
- * with SIGBUS or SIGSEGV, with or without extracted video firmware. */
-static const char *default_hwdec(const char *vendor, const char *renderer) {
-    if (vaapi_interop_only(vendor, renderer)) return "vaapi,vaapi-copy";
+ * hybrid laptop. Copy mode (vaapi-copy) opens its own DRM render node and
+ * defaults to renderD128, which on a hybrid laptop can be a Nouveau dGPU
+ * without video firmware (crashing with SIGBUS). Only enable vaapi-copy when
+ * the GL DRM render node is known so vaapi-device can pin it to that GPU.
+ * On NVIDIA's proprietary driver, NVDEC uses CUDA directly without going
+ * through libva-nvidia-driver (which can also keep the GPU pinned in P2 while
+ * parked). Nouveau's VA-API driver crashes the renderer with SIGBUS or
+ * SIGSEGV, with or without extracted video firmware. */
+static const char *default_hwdec(const char *vendor, const char *renderer,
+                                 const char *render_node) {
+    if (vaapi_interop_only(vendor, renderer)) {
+        return (render_node && *render_node) ? "vaapi,vaapi-copy" : "vaapi";
+    }
     if (cuda_interop_only(vendor)) return "nvdec,nvdec-copy";
     if (nouveau_gl(vendor, renderer)) return "no";
     return "auto-safe";
@@ -167,13 +174,23 @@ static const char *default_hwdec(const char *vendor, const char *renderer) {
  * default NVIDIA uses only CUDA while still letting an explicit OWE_HWDEC
  * override (such as vaapi) probe other interops. */
 static const char *default_hwdec_interop(const char *vendor, const char *renderer,
-                                         const char *hwdec_override) {
-    const char *hwdec = (hwdec_override && *hwdec_override) ? hwdec_override
-                                                            : default_hwdec(vendor, renderer);
+                                         const char *hwdec_override, const char *render_node) {
+    const char *hwdec = (hwdec_override && *hwdec_override)
+                            ? hwdec_override
+                            : default_hwdec(vendor, renderer, render_node);
     if (strcmp(hwdec, "no") == 0) return "no";
     if (vaapi_interop_only(vendor, renderer)) return "vaapi";
     if ((!hwdec_override || !*hwdec_override) && cuda_interop_only(vendor)) return "cuda";
     return NULL;
+}
+
+/* Pin VA-API (including vaapi-copy) to the GL GPU's DRM render node on Intel
+ * and AMD so a failed driver init never falls over to another GPU's node. */
+static const char *default_vaapi_device(const char *vendor, const char *renderer,
+                                        const char *hwdec_override, const char *render_node) {
+    if (hwdec_override && strcmp(hwdec_override, "no") == 0) return NULL;
+    if (!vaapi_interop_only(vendor, renderer)) return NULL;
+    return (render_node && *render_node) ? render_node : NULL;
 }
 
 /* owe-render's main sets CUDA_DISABLE_PERF_BOOST before any driver thread
@@ -296,9 +313,12 @@ struct owe_mpv *owe_mpv_new(struct owe_wayland *wl) {
     }
     mpv_request_log_messages(m->handle, "warn");
     set_opt(m->handle, "vo", "libmpv");
+    const char *render_node = owe_egl_render_node(owe_app_get()->egl);
     const char *hwdec_override = getenv("OWE_HWDEC");
     set_opt(m->handle, "hwdec",
-            hwdec_override && *hwdec_override ? hwdec_override : default_hwdec(vendor, renderer));
+            hwdec_override && *hwdec_override
+                ? hwdec_override
+                : default_hwdec(vendor, renderer, render_node));
     /* A video wallpaper plays its audio track through the default output.
      * Cover art stays off, and a session with no audio server keeps a null
      * output instead of failing the track. */
@@ -346,9 +366,13 @@ struct owe_mpv *owe_mpv_new(struct owe_wayland *wl) {
     set_opt(m->handle, "hwdec-extra-frames", "3");
     /* Audio and video stay in step. A silent file uses the default clock. */
     set_opt(m->handle, "video-sync", "audio");
-    const char *interop = default_hwdec_interop(vendor, renderer, hwdec_override);
+    const char *interop = default_hwdec_interop(vendor, renderer, hwdec_override, render_node);
     if (interop) {
         set_opt(m->handle, "gpu-hwdec-interop", interop);
+    }
+    const char *vaapi_device = default_vaapi_device(vendor, renderer, hwdec_override, render_node);
+    if (vaapi_device) {
+        set_opt(m->handle, "vaapi-device", vaapi_device);
     }
     set_extra_options(m->handle);
     rc = mpv_initialize(m->handle);
@@ -363,6 +387,11 @@ struct owe_mpv *owe_mpv_new(struct owe_wayland *wl) {
     }
     char *hwdec = mpv_get_property_string(m->handle, "hwdec");
     OWE_INFO("mpv requested hwdec=%s", hwdec ? hwdec : "unknown");
+    if (vaapi_device) {
+        char *dev = mpv_get_property_string(m->handle, "vaapi-device");
+        OWE_INFO("mpv vaapi-device=%s", dev ? dev : "unknown");
+        mpv_free(dev);
+    }
     log_cuda_perf_boost(vendor, hwdec);
     mpv_free(hwdec);
     check_fence_leak(m);

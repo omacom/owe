@@ -290,29 +290,42 @@ int main(void) {
     verify(cuda_interop_only("NVIDIA Corporation") && !cuda_interop_only("nouveau") &&
            !cuda_interop_only("Intel") && !cuda_interop_only(NULL),
            "only proprietary NVIDIA GL selects the CUDA interop");
-    verify(strcmp(default_hwdec("Intel", "Mesa Intel(R) UHD Graphics (ADL-S GT1)"), "vaapi,vaapi-copy") == 0 &&
-           strcmp(default_hwdec("AMD", "AMD Radeon 860M Graphics (radeonsi, krackan1, ACO)"), "vaapi,vaapi-copy") == 0 &&
-           strcmp(default_hwdec("NVIDIA Corporation", "NVIDIA GeForce RTX 4070 Ti/PCIe/SSE2"), "nvdec,nvdec-copy") == 0 &&
-           strcmp(default_hwdec("Mesa", "llvmpipe (LLVM 21.1.8, 256 bits)"), "auto-safe") == 0 &&
-           strcmp(default_hwdec("Mesa", "zink Vulkan 1.4(NVIDIA GeForce RTX 3060 (NVK GA106))"), "auto-safe") == 0 &&
-           strcmp(default_hwdec("Mesa", "NV"), "auto-safe") == 0 &&
-           strcmp(default_hwdec("Mesa", "NV1234"), "auto-safe") == 0 &&
-           strcmp(default_hwdec(NULL, NULL), "auto-safe") == 0,
-           "Intel/AMD use VA-API, NVIDIA uses NVDEC, other GPUs keep auto-safe");
-    verify(strcmp(default_hwdec("nouveau", "NVE4"), "no") == 0 &&
-           strcmp(default_hwdec("Mesa", "NVE7"), "no") == 0 &&
-           strcmp(default_hwdec("Mesa", "NVE4"), "no") == 0 &&
-           strcmp(default_hwdec("Mesa", "NV137"), "no") == 0 &&
-           strcmp(default_hwdec("Mesa", "Gallium 0.4 on NVE7"), "no") == 0,
+    verify(strcmp(default_hwdec("Intel", "Mesa Intel(R) UHD Graphics (ADL-S GT1)", "/dev/dri/renderD129"), "vaapi,vaapi-copy") == 0 &&
+           strcmp(default_hwdec("AMD", "AMD Radeon 860M Graphics (radeonsi, krackan1, ACO)", "/dev/dri/renderD128"), "vaapi,vaapi-copy") == 0 &&
+           strcmp(default_hwdec("Intel", "Mesa Intel(R) HD Graphics 4000 (IVB GT2)", NULL), "vaapi") == 0 &&
+           strcmp(default_hwdec("AMD", "AMD Radeon 860M Graphics (radeonsi, krackan1, ACO)", ""), "vaapi") == 0 &&
+           strcmp(default_hwdec("NVIDIA Corporation", "NVIDIA GeForce RTX 4070 Ti/PCIe/SSE2", "/dev/dri/renderD128"), "nvdec,nvdec-copy") == 0 &&
+           strcmp(default_hwdec("Mesa", "llvmpipe (LLVM 21.1.8, 256 bits)", NULL), "auto-safe") == 0 &&
+           strcmp(default_hwdec("Mesa", "zink Vulkan 1.4(NVIDIA GeForce RTX 3060 (NVK GA106))", NULL), "auto-safe") == 0 &&
+           strcmp(default_hwdec("Mesa", "NV", NULL), "auto-safe") == 0 &&
+           strcmp(default_hwdec("Mesa", "NV1234", NULL), "auto-safe") == 0 &&
+           strcmp(default_hwdec(NULL, NULL, NULL), "auto-safe") == 0,
+           "Intel/AMD use VA-API (with vaapi-copy only when pinned), NVIDIA uses NVDEC, other GPUs keep auto-safe");
+    verify(strcmp(default_hwdec("nouveau", "NVE4", NULL), "no") == 0 &&
+           strcmp(default_hwdec("Mesa", "NVE7", NULL), "no") == 0 &&
+           strcmp(default_hwdec("Mesa", "NVE4", NULL), "no") == 0 &&
+           strcmp(default_hwdec("Mesa", "NV137", NULL), "no") == 0 &&
+           strcmp(default_hwdec("Mesa", "Gallium 0.4 on NVE7", "/dev/dri/renderD128"), "no") == 0,
            "Nouveau GL decodes in software");
-    verify(strcmp(default_hwdec_interop("Intel", "Mesa Intel(R) Arc(tm) B390 (PTL)", NULL), "vaapi") == 0 &&
-           strcmp(default_hwdec_interop("NVIDIA Corporation", "NVIDIA GeForce RTX 2080 SUPER/PCIe/SSE2", NULL), "cuda") == 0 &&
-           default_hwdec_interop("NVIDIA Corporation", "NVIDIA GeForce RTX 2080 SUPER/PCIe/SSE2", "vaapi") == NULL &&
-           strcmp(default_hwdec_interop("NVIDIA Corporation", "NVIDIA GeForce RTX 2080 SUPER/PCIe/SSE2", "no"), "no") == 0 &&
-           strcmp(default_hwdec_interop("nouveau", "NVE4", NULL), "no") == 0 &&
-           strcmp(default_hwdec_interop("Mesa", "NVE7", NULL), "no") == 0 &&
-           default_hwdec_interop("Broadcom", "V3D 7.1.10.2", NULL) == NULL,
+    verify(strcmp(default_hwdec_interop("Intel", "Mesa Intel(R) Arc(tm) B390 (PTL)", NULL, "/dev/dri/renderD129"), "vaapi") == 0 &&
+           strcmp(default_hwdec_interop("Intel", "Mesa Intel(R) HD Graphics 4000 (IVB GT2)", NULL, NULL), "vaapi") == 0 &&
+           strcmp(default_hwdec_interop("NVIDIA Corporation", "NVIDIA GeForce RTX 2080 SUPER/PCIe/SSE2", NULL, NULL), "cuda") == 0 &&
+           default_hwdec_interop("NVIDIA Corporation", "NVIDIA GeForce RTX 2080 SUPER/PCIe/SSE2", "vaapi", NULL) == NULL &&
+           strcmp(default_hwdec_interop("NVIDIA Corporation", "NVIDIA GeForce RTX 2080 SUPER/PCIe/SSE2", "no", NULL), "no") == 0 &&
+           strcmp(default_hwdec_interop("nouveau", "NVE4", NULL, NULL), "no") == 0 &&
+           strcmp(default_hwdec_interop("Mesa", "NVE7", NULL, NULL), "no") == 0 &&
+           default_hwdec_interop("Broadcom", "V3D 7.1.10.2", NULL, NULL) == NULL,
            "hwdec interop matches the selected GPU and respects OWE_HWDEC overrides");
+    verify(strcmp(default_vaapi_device("Intel", "Mesa Intel(R) HD Graphics 4000 (IVB GT2)", NULL, "/dev/dri/renderD129"), "/dev/dri/renderD129") == 0 &&
+           strcmp(default_vaapi_device("AMD", "AMD Radeon 860M Graphics (radeonsi, krackan1, ACO)", NULL, "/dev/dri/renderD128"), "/dev/dri/renderD128") == 0 &&
+           strcmp(default_vaapi_device("Intel", "Mesa Intel(R) HD Graphics 4000 (IVB GT2)", "vaapi-copy", "/dev/dri/renderD129"), "/dev/dri/renderD129") == 0 &&
+           default_vaapi_device("Intel", "Mesa Intel(R) HD Graphics 4000 (IVB GT2)", "no", "/dev/dri/renderD129") == NULL &&
+           default_vaapi_device("Intel", "Mesa Intel(R) HD Graphics 4000 (IVB GT2)", NULL, NULL) == NULL &&
+           default_vaapi_device("Intel", "Mesa Intel(R) HD Graphics 4000 (IVB GT2)", NULL, "") == NULL &&
+           default_vaapi_device("NVIDIA Corporation", "NVIDIA GeForce RTX 4070 Ti/PCIe/SSE2", NULL, "/dev/dri/renderD128") == NULL &&
+           default_vaapi_device("Mesa", "NVE7", NULL, "/dev/dri/renderD128") == NULL &&
+           default_vaapi_device("Mesa", "llvmpipe (LLVM 21.1.8, 256 bits)", NULL, "/dev/dri/renderD128") == NULL,
+           "Intel/AMD pin vaapi-device to the GL render node when available");
     setenv("LIBVA_DRIVER_NAME", "nvidia", 1);
     drop_nvidia_va_driver("NVIDIA Corporation", "NVIDIA GeForce RTX 4070 Ti/PCIe/SSE2");
     bool kept_on_nvidia = getenv("LIBVA_DRIVER_NAME") != NULL;

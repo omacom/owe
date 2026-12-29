@@ -1,6 +1,7 @@
 #include "egl.h"
 
 #include <stdbool.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -8,6 +9,10 @@
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
 #include <wayland-egl.h>
+
+#ifndef EGL_DRM_RENDER_NODE_FILE_EXT
+#define EGL_DRM_RENDER_NODE_FILE_EXT 0x3377
+#endif
 
 #include "log.h"
 #include "wayland.h"
@@ -32,7 +37,68 @@ struct owe_egl {
     EGLSurface current;
     struct owe_gl_prog blit;
     bool gles;
+    char render_node[256];
 };
+
+static bool has_egl_extension(const char *exts, const char *name) {
+    size_t len;
+    const char *p;
+    if (!exts || !name || !*name) {
+        return false;
+    }
+    len = strlen(name);
+    p = exts;
+    while ((p = strstr(p, name)) != NULL) {
+        if ((p == exts || p[-1] == ' ') && (p[len] == '\0' || p[len] == ' ')) {
+            return true;
+        }
+        p += len;
+    }
+    return false;
+}
+
+static void resolve_render_node(EGLDisplay display, const char *client_exts,
+                                PFNEGLQUERYDISPLAYATTRIBEXTPROC query_display_attrib,
+                                PFNEGLQUERYDEVICESTRINGEXTPROC query_device_string,
+                                char *out, size_t out_size) {
+    EGLAttrib dev = 0;
+    const char *dev_exts;
+    const char *node;
+    int n;
+
+    if (!out || out_size == 0) {
+        return;
+    }
+    out[0] = '\0';
+    if (display == EGL_NO_DISPLAY || !has_egl_extension(client_exts, "EGL_EXT_device_query") ||
+        !query_display_attrib || !query_device_string) {
+        return;
+    }
+    if (!query_display_attrib(display, EGL_DEVICE_EXT, &dev) ||
+        (EGLDeviceEXT)dev == EGL_NO_DEVICE_EXT) {
+        return;
+    }
+    dev_exts = query_device_string((EGLDeviceEXT)dev, EGL_EXTENSIONS);
+    if (!has_egl_extension(dev_exts, "EGL_EXT_device_drm_render_node")) {
+        return;
+    }
+    node = query_device_string((EGLDeviceEXT)dev, EGL_DRM_RENDER_NODE_FILE_EXT);
+    if (!node || !*node) {
+        return;
+    }
+    n = snprintf(out, out_size, "%s", node);
+    if (n < 0 || (size_t)n >= out_size) {
+        out[0] = '\0';
+    }
+}
+
+static void query_render_node(EGLDisplay display, char *out, size_t out_size) {
+    resolve_render_node(
+        display, eglQueryString(EGL_NO_DISPLAY, EGL_EXTENSIONS),
+        (PFNEGLQUERYDISPLAYATTRIBEXTPROC)eglGetProcAddress("eglQueryDisplayAttribEXT"),
+        (PFNEGLQUERYDEVICESTRINGEXTPROC)eglGetProcAddress("eglQueryDeviceStringEXT"),
+        out, out_size);
+}
 
 /* The shader bodies are valid GLSL 1.50 and GLSL ES 3.00. Texture coordinates
  * need highp, because mediump cannot address each texel of a 4K frame. */
@@ -238,6 +304,10 @@ struct owe_egl *owe_egl_new(struct owe_wayland *wl) {
     const char *gl_version = (const char *)glGetString(GL_VERSION);
     OWE_INFO("OpenGL vendor=%s renderer=%s version=%s", gl_vendor ? gl_vendor : "unknown",
              gl_renderer ? gl_renderer : "unknown", gl_version ? gl_version : "unknown");
+    query_render_node(e->display, e->render_node, sizeof(e->render_node));
+    if (e->render_node[0]) {
+        OWE_INFO("EGL DRM render node=%s", e->render_node);
+    }
     return e;
 }
 
@@ -285,6 +355,10 @@ void *owe_egl_context(struct owe_egl *egl) {
 
 void *owe_egl_config(struct owe_egl *egl) {
     return egl ? egl->config : NULL;
+}
+
+const char *owe_egl_render_node(struct owe_egl *egl) {
+    return (egl && egl->render_node[0]) ? egl->render_node : NULL;
 }
 
 void *owe_egl_create_window_surface(struct owe_egl *egl, void *egl_window) {

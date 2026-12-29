@@ -273,10 +273,8 @@ media is silent. Source files remain intact.
   and draw it without blending. While a still fades in, the surface has no
   opaque region, so the compositor blends it. A crossfade over video keeps
   the opaque region, because the video below it keeps the alpha at 1.
-- Hardware decode is on by default. When OpenGL renders on Intel or AMD,
-  the renderer decodes with `vaapi,vaapi-copy` and ignores
-  `LIBVA_DRIVER_NAME=nvidia`, so a hybrid laptop decodes on the GPU that
-  renders. On NVIDIA's proprietary driver, it uses the CUDA interop with
+- Hardware decode is on by default. On Intel and AMD, the renderer ignores `LIBVA_DRIVER_NAME=nvidia` and uses `vaapi`. When EGL identifies the active DRM render node, the renderer also enables `vaapi-copy` and sets `vaapi-device` to that node so copy mode uses the same GPU.
+  On NVIDIA's proprietary driver, it uses the CUDA interop with
   `nvdec,nvdec-copy` so libmpv does not also initialize `libva-nvidia-driver`.
   A CUDA context holds that GPU in the P2 performance state for the whole
   process, so owe-render sets `CUDA_DISABLE_PERF_BOOST=1` at startup unless
