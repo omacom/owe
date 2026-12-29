@@ -77,6 +77,9 @@ static void set_source(const char *path, owe_media_kind_t kind);
 static void on_renderer_replaced(void);
 #define SHELL_START_RETRY_MS 1000
 #define SHELL_RESYNC_RETRY_MS 5000
+/* A background plugin can map its layer before it answers calls. */
+#define SHELL_PLUGIN_WAIT_MS 5000
+#define SHELL_PLUGIN_RETRY_MS 1000
 /* How long an intro held on its first frame waits to be asked to play. */
 #define INTRO_HOLD_TIMEOUT_MS 3000
 
@@ -399,7 +402,8 @@ static int activate_renderer(void) {
     if (!owed_render_is_alive(app->supervisor)) {
         return -1;
     }
-    if (app->shell_enabled != 0 && owed_shell_background_set(false) < 0) {
+    int rc = app->shell_enabled != 0 ? owed_shell_background_set(false) : 0;
+    if (rc < 0) {
         /* A busy shell can run a call after omarchy-shell gave up on it, so
          * the shell may have let go of its still after all. */
         if (app->shell_enabled == 1) app->shell_resync = true;
@@ -413,6 +417,10 @@ static int activate_renderer(void) {
     app->shell_stop_at_ms = 0;
     app->shell_enabled = 0;
     app->shell_resync = false;
+    if (rc == OWED_SHELL_LEFT_ALONE) {
+        app->shell_plugin_until_ms = monotonic_ms() + SHELL_PLUGIN_WAIT_MS;
+        app->shell_resuspend_at_ms = monotonic_ms() + SHELL_PLUGIN_RETRY_MS;
+    }
     return 0;
 }
 
@@ -1428,15 +1436,25 @@ static bool source_failed(void) {
 static void resuspend_shell(void) {
     owed_app_t *app = &g_app;
     int64_t now = monotonic_ms();
-    if (owed_hypr_take_shell_background_opened(app->hypr))
+    int rc;
+    if (owed_hypr_take_shell_background_opened(app->hypr)) {
         app->shell_resuspend_at_ms = now;
+        app->shell_plugin_until_ms = now + SHELL_PLUGIN_WAIT_MS;
+    }
     if (app->engine != OWE_ENGINE_RENDERER || app->shell_enabled != 0) {
         app->shell_resuspend_at_ms = 0;
         return;
     }
     if (!app->shell_resuspend_at_ms || now < app->shell_resuspend_at_ms) return;
-    app->shell_resuspend_at_ms = owed_shell_background_set(false) >= 0
-                                    ? 0 : monotonic_ms() + SHELL_RESYNC_RETRY_MS;
+    rc = owed_shell_background_set(false);
+    now = monotonic_ms();
+    if (rc < 0) {
+        app->shell_resuspend_at_ms = now + SHELL_RESYNC_RETRY_MS;
+    } else if (rc == OWED_SHELL_LEFT_ALONE && now < app->shell_plugin_until_ms) {
+        app->shell_resuspend_at_ms = now + SHELL_PLUGIN_RETRY_MS;
+    } else {
+        app->shell_resuspend_at_ms = 0;
+    }
 }
 
 void owed_app_apply_policy(void) {

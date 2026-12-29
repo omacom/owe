@@ -218,6 +218,10 @@ def main():
             "#!/bin/sh\nprintf '%s timeout=%s\\n' \"$*\" \"$OMARCHY_SHELL_IPC_TIMEOUT\" >>\"$OWE_TEST_SHELL_LOG\"\n"
             "if [ -e \"$XDG_RUNTIME_DIR/suspend-fail\" ] && { [ \"$4\" = false ] || { [ \"$2\" = setSuspended ] && [ \"$3\" = true ]; }; }; then exit 1; fi\n"
             "if [ -e \"$OWE_TEST_SHELL_FAIL\" ] && { [ \"$4\" = true ] || { [ \"$2\" = setSuspended ] && [ \"$3\" = false ]; }; }; then exit 1; fi\n"
+            "if [ -e \"$XDG_RUNTIME_DIR/clone-loading\" ]; then\n"
+            "  if [ \"$2\" = setSuspended ]; then echo 'Target not found.' >&2; exit 1; fi\n"
+            "  if [ \"$2\" = listPlugins ]; then echo '[{\"id\":\"me.background\",\"enabled\":true,\"clonedFrom\":\"omarchy.background\"},{\"id\":\"omarchy.background\",\"enabled\":false}]'; fi\n"
+            "fi\n"
             "exit 0\n")
         shell_stub.chmod(0o755)
         shell_log = root / "shell.log"
@@ -301,6 +305,13 @@ def main():
                     time.sleep(0.02)
                 (root / "suspend-fail").unlink()
                 wait_suspended(before_failure + 2)
+                # A clone of the background may do the same: enabled, not answering yet.
+                (root / "clone-loading").touch()
+                before_clone = suspended_calls()
+                events.sendall(b"openlayer>>omarchy-background\n")
+                wait_suspended(before_clone + 2)
+                (root / "clone-loading").unlink()
+                wait_suspended(before_clone + 3)
                 new_commands = [json.loads(line) for line in commands_path.read_text().splitlines()
                                 [len(commands_before_restart):]]
                 check(not any(command["cmd"] in ("load", "fade") for command in new_commands),
