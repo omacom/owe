@@ -9,6 +9,10 @@
 #include "log.h"
 #include "owe_spawn.h"
 #include "strutil.h"
+#include "yyjson.h"
+
+#define BACKGROUND_PLUGIN "omarchy.background"
+#define PLUGIN_LIST_MAX (1024 * 1024)
 
 /* Prefer the first omarchy-shell on PATH, then the session Omarchy tree. */
 static const char *shell_command(void) {
@@ -42,55 +46,62 @@ static const char *shell_command(void) {
     return "omarchy-shell";
 }
 
-static bool is_ascii_space(char c) {
-    return c == ' ' || c == '\t' || c == '\r' || c == '\n';
-}
-
-bool owed_shell_reply_accepted(const char *reply) {
-    const char *start;
-    const char *end;
-    size_t len;
-    if (!reply) {
+bool owed_shell_reply_settles(bool enabled, const char *reply, const char *plugins) {
+    bool stock_off = false;
+    bool clone_on = false;
+    size_t i, max;
+    yyjson_val *plugin;
+    yyjson_doc *doc;
+    /* An older clone, or another background plugin: it cannot be suspended, so
+     * it never hid itself either, and the renderer draws above it. */
+    if (strstr(reply, "Function not found")) {
         return true;
     }
-    start = reply;
-    while (*start && is_ascii_space(*start)) {
-        start++;
+    if (!plugins || !strstr(reply, "Target not found")) {
+        return false;
     }
-    end = start + strlen(start);
-    while (end > start && is_ascii_space(end[-1])) {
-        end--;
+    doc = yyjson_read(plugins, strlen(plugins), 0);
+    yyjson_arr_foreach(yyjson_doc_get_root(doc), i, max, plugin) {
+        const char *id = yyjson_get_str(yyjson_obj_get(plugin, "id"));
+        const char *source = yyjson_get_str(yyjson_obj_get(plugin, "clonedFrom"));
+        bool on = yyjson_get_bool(yyjson_obj_get(plugin, "enabled"));
+        if (id && strcmp(id, BACKGROUND_PLUGIN) == 0) stock_off = !on;
+        if (source && strcmp(source, BACKGROUND_PLUGIN) == 0 && on) clone_on = true;
     }
-    len = (size_t)(end - start);
-    return len == 0 || (len == 2 && memcmp(start, "ok", 2) == 0);
+    yyjson_doc_free(doc);
+    /* A plugin that is still loading starts with its still visible. */
+    return enabled ? clone_on : stock_off;
 }
 
-int owed_shell_plugin_set(bool enabled) {
+int owed_shell_background_set(bool enabled) {
     char log[4096];
     const char *command = shell_command();
-    char *argv[] = { (char *)command, "shell", "setPluginEnabled", "omarchy.background",
-                     (char *)(enabled ? "true" : "false"), NULL };
     char *suspend[] = { (char *)command, "background", "setSuspended",
                         (char *)(enabled ? "false" : "true"), NULL };
     /* omarchy-shell gives the shell 2 seconds to answer by default. A shell
-     * that is still starting, as at login, can take longer to switch a
-     * plugin, so let it use most of the time this call waits for it. */
+     * that is still starting, as at login, can take longer, so let it use most
+     * of the time this call waits for it. */
     setenv("OMARCHY_SHELL_IPC_TIMEOUT", "4s", 0);
     /* Prevent any fallback to qs ipc from blocking on qtengine/xdg-desktop-portal. */
     setenv("QT_QPA_PLATFORMTHEME", "", 1);
     setenv("QT_NO_XDG_DESKTOP_PORTAL", "1", 1);
-    if (owe_spawn_capture(command, suspend, log, sizeof(log), 5000) == 0) {
-        OWE_INFO("shell background %s", enabled ? "enabled" : "disabled");
-        return 0;
-    }
-    /* setPluginEnabled prints "unknown" and exits 0 if the shell's plugin scan
-     * has not registered omarchy.background yet, so check stdout too. */
-    if (owe_spawn_capture(command, argv, log, sizeof(log), 5000) != 0 ||
-        !owed_shell_reply_accepted(log)) {
+    if (owe_spawn_capture(command, suspend, log, sizeof(log), 5000) != 0) {
+        char *list[] = { (char *)command, "shell", "listPlugins", NULL };
+        char *plugins = strstr(log, "Target not found") ? malloc(PLUGIN_LIST_MAX) : NULL;
+        bool settled;
+        if (plugins && owe_spawn_capture(command, list, plugins, PLUGIN_LIST_MAX, 5000) != 0) {
+            plugins[0] = '\0';
+        }
+        settled = owed_shell_reply_settles(enabled, log, plugins);
+        free(plugins);
         owe_trim(log);
-        OWE_WARN("shell background %s failed: %s", enabled ? "enable" : "disable",
-                 log[0] ? log : "command failed");
-        return -1;
+        if (!settled) {
+            OWE_WARN("shell background %s failed: %s", enabled ? "enable" : "disable",
+                     log[0] ? log : "command failed");
+            return -1;
+        }
+        OWE_INFO("the shell's background plugin was left alone: %s", log);
+        return OWED_SHELL_LEFT_ALONE;
     }
     OWE_INFO("shell background %s", enabled ? "enabled" : "disabled");
     return 0;

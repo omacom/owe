@@ -329,6 +329,7 @@ static int switch_to_shell(void) {
     owed_app_t *app = &g_app;
     int64_t now = monotonic_ms();
     bool held = false;
+    int rc = 0;
     if (now < app->shell_retry_at_ms) return -1;
     /* The shell call can take seconds, and the renderer parks 2 seconds after
      * it. Hold the current video frame for that time instead of decoding and
@@ -337,7 +338,11 @@ static int switch_to_shell(void) {
         owed_render_is_alive(app->supervisor) && owed_supervisor_pause(app->supervisor) == 0) {
         held = true;
     }
-    if (app->shell_enabled != 1 && owed_shell_plugin_set(true) != 0) {
+    if (app->shell_enabled != 1) {
+        rc = owed_shell_background_set(true);
+        app->shell_left_alone = rc == OWED_SHELL_LEFT_ALONE;
+    }
+    if (rc < 0) {
         if (held) owed_supervisor_resume(app->supervisor);
         now = monotonic_ms();
         if (shell_starting()) {
@@ -394,7 +399,7 @@ static int activate_renderer(void) {
     if (!owed_render_is_alive(app->supervisor)) {
         return -1;
     }
-    if (app->shell_enabled != 0 && owed_shell_plugin_set(false) != 0) {
+    if (app->shell_enabled != 0 && owed_shell_background_set(false) < 0) {
         /* A busy shell can run a call after omarchy-shell gave up on it, so
          * the shell may have let go of its still after all. */
         if (app->shell_enabled == 1) app->shell_resync = true;
@@ -504,7 +509,11 @@ static void process_shell_handoff(void) {
         if (!app->handoff_pending && app->engine == OWE_ENGINE_SHELL &&
             owed_render_is_alive(app->supervisor)) {
             char reply[1024];
-            if (owed_supervisor_send(app->supervisor, "{\"cmd\":\"park\"}", reply, sizeof(reply)) == 0 &&
+            /* A parked renderer keeps its last frame on screen, under the
+             * layer that the shell maps again. A plugin that never let go of
+             * its layer maps none, so that frame would stay on top of it. */
+            if (!app->shell_left_alone &&
+                owed_supervisor_send(app->supervisor, "{\"cmd\":\"park\"}", reply, sizeof(reply)) == 0 &&
                 owe_json_ok(reply)) {
                 app->renderer_warm_until_ms = monotonic_ms() + RENDERER_WARM_MS;
                 OWE_INFO("renderer parked, the shell draws the still");
@@ -1395,7 +1404,7 @@ static void resync_shell(void) {
     owed_app_t *app = &g_app;
     int64_t now = monotonic_ms();
     if (!app->shell_resync || now < app->shell_retry_at_ms) return;
-    if (owed_shell_plugin_set(true) != 0) {
+    if (owed_shell_background_set(true) < 0) {
         app->shell_retry_at_ms = now + SHELL_RESYNC_RETRY_MS;
         return;
     }
@@ -1426,7 +1435,7 @@ static void resuspend_shell(void) {
         return;
     }
     if (!app->shell_resuspend_at_ms || now < app->shell_resuspend_at_ms) return;
-    app->shell_resuspend_at_ms = owed_shell_plugin_set(false) == 0
+    app->shell_resuspend_at_ms = owed_shell_background_set(false) >= 0
                                     ? 0 : monotonic_ms() + SHELL_RESYNC_RETRY_MS;
 }
 
@@ -2146,7 +2155,7 @@ int main(int argc, char **argv) {
         /* The shell draws its still a few frames after it answers. Stopping
          * the renderer before then leaves the screen empty in between, which
          * a logout showed as a black flash. */
-        if (owed_shell_plugin_set(true) == 0) {
+        if (owed_shell_background_set(true) >= 0) {
             /* A signal cuts a sleep short, so wait out the whole allowance. */
             int64_t until = monotonic_ms() + SHUTDOWN_HANDBACK_MS;
             int64_t left;

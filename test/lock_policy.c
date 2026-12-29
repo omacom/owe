@@ -88,7 +88,7 @@ static bool shell_plugin_enabled;
 static bool shell_plugin_fail;
 static int shell_plugin_delay_ms;
 
-int owed_shell_plugin_set(bool enabled) {
+int owed_shell_background_set(bool enabled) {
     shell_plugin_calls++;
     shell_plugin_enabled = enabled;
     if (shell_plugin_delay_ms > 0) {
