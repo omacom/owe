@@ -13,6 +13,7 @@ int owe_egl_make_current(struct owe_egl *egl);
 void *owe_egl_display(struct owe_egl *egl);
 void *owe_egl_context(struct owe_egl *egl);
 void *owe_egl_config(struct owe_egl *egl);
+const char *owe_egl_render_node(struct owe_egl *egl);
 
 void *owe_egl_create_window_surface(struct owe_egl *egl, void *egl_window);
 void owe_egl_destroy_output(struct owe_egl *egl, struct owe_output *out);

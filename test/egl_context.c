@@ -169,9 +169,121 @@ static void check_api(EGLDisplay display, bool gles) {
     printf("%s context reuse and output release passed\n", gles ? "OpenGL ES" : "OpenGL");
 }
 
+static EGLBoolean mock_query_ok = EGL_TRUE;
+static EGLDeviceEXT mock_device = (EGLDeviceEXT)0x1;
+static const char *mock_device_exts = NULL;
+static const char *mock_render_node = NULL;
+
+static EGLBoolean mock_query_display_attrib(EGLDisplay display, EGLint attribute, EGLAttrib *value) {
+    (void)display;
+    if (!mock_query_ok || attribute != EGL_DEVICE_EXT) {
+        return EGL_FALSE;
+    }
+    *value = (EGLAttrib)mock_device;
+    return EGL_TRUE;
+}
+
+static const char *mock_query_device_string(EGLDeviceEXT device, EGLint name) {
+    if (device != mock_device) {
+        return NULL;
+    }
+    if (name == EGL_EXTENSIONS) {
+        return mock_device_exts;
+    }
+    if (name == EGL_DRM_RENDER_NODE_FILE_EXT) {
+        return mock_render_node;
+    }
+    return NULL;
+}
+
+static void check_render_node(EGLDisplay display) {
+    struct owe_egl egl = {0};
+    char small_buf[8];
+
+    CHECK(has_egl_extension("EGL_EXT_device_query", "EGL_EXT_device_query"));
+    CHECK(has_egl_extension("EGL_EXT_client_extensions EGL_EXT_device_query EGL_KHR_debug",
+                            "EGL_EXT_device_query"));
+    CHECK(!has_egl_extension("EGL_EXT_device_query_name", "EGL_EXT_device_query"));
+    CHECK(!has_egl_extension("EGL_EXT_device_drm_render_node", "EGL_EXT_device_drm"));
+    CHECK(!has_egl_extension(NULL, "EGL_EXT_device_query"));
+    CHECK(!has_egl_extension("", "EGL_EXT_device_query"));
+
+    /* Happy path: EGL_EXT_device_query + EGL_EXT_device_drm_render_node resolve renderD129. */
+    mock_query_ok = EGL_TRUE;
+    mock_device = (EGLDeviceEXT)0x1;
+    mock_device_exts = "EGL_EXT_device_drm EGL_EXT_device_drm_render_node";
+    mock_render_node = "/dev/dri/renderD129";
+    resolve_render_node(display, "EGL_EXT_device_query EGL_EXT_platform_wayland",
+                        mock_query_display_attrib, mock_query_device_string,
+                        egl.render_node, sizeof(egl.render_node));
+    CHECK(owe_egl_render_node(&egl) && strcmp(owe_egl_render_node(&egl), "/dev/dri/renderD129") == 0);
+
+    /* Prefix-only client extension must not match EGL_EXT_device_query. */
+    resolve_render_node(display, "EGL_EXT_device_query_name",
+                        mock_query_display_attrib, mock_query_device_string,
+                        egl.render_node, sizeof(egl.render_node));
+    CHECK(owe_egl_render_node(&egl) == NULL);
+
+    /* Missing function pointers must clear the render node. */
+    resolve_render_node(display, "EGL_EXT_device_query",
+                        NULL, mock_query_device_string,
+                        egl.render_node, sizeof(egl.render_node));
+    CHECK(owe_egl_render_node(&egl) == NULL);
+
+    /* Failed device attribute query or EGL_NO_DEVICE_EXT yields NULL. */
+    mock_query_ok = EGL_FALSE;
+    resolve_render_node(display, "EGL_EXT_device_query",
+                        mock_query_display_attrib, mock_query_device_string,
+                        egl.render_node, sizeof(egl.render_node));
+    CHECK(owe_egl_render_node(&egl) == NULL);
+
+    mock_query_ok = EGL_TRUE;
+    mock_device = EGL_NO_DEVICE_EXT;
+    resolve_render_node(display, "EGL_EXT_device_query",
+                        mock_query_display_attrib, mock_query_device_string,
+                        egl.render_node, sizeof(egl.render_node));
+    CHECK(owe_egl_render_node(&egl) == NULL);
+
+    /* Software / non-render-node devices without EGL_EXT_device_drm_render_node yield NULL. */
+    mock_device = (EGLDeviceEXT)0x1;
+    mock_device_exts = "EGL_MESA_device_software";
+    resolve_render_node(display, "EGL_EXT_device_query",
+                        mock_query_display_attrib, mock_query_device_string,
+                        egl.render_node, sizeof(egl.render_node));
+    CHECK(owe_egl_render_node(&egl) == NULL);
+
+    /* NULL or empty render node string yields NULL. */
+    mock_device_exts = "EGL_EXT_device_drm_render_node";
+    mock_render_node = NULL;
+    resolve_render_node(display, "EGL_EXT_device_query",
+                        mock_query_display_attrib, mock_query_device_string,
+                        egl.render_node, sizeof(egl.render_node));
+    CHECK(owe_egl_render_node(&egl) == NULL);
+
+    mock_render_node = "";
+    resolve_render_node(display, "EGL_EXT_device_query",
+                        mock_query_display_attrib, mock_query_device_string,
+                        egl.render_node, sizeof(egl.render_node));
+    CHECK(owe_egl_render_node(&egl) == NULL);
+
+    /* Truncated path must be discarded rather than returned partially. */
+    mock_render_node = "/dev/dri/renderD129";
+    resolve_render_node(display, "EGL_EXT_device_query",
+                        mock_query_display_attrib, mock_query_device_string,
+                        small_buf, sizeof(small_buf));
+    CHECK(small_buf[0] == '\0');
+    CHECK(owe_egl_render_node(NULL) == NULL);
+
+    /* Real EGL display query must not fail or crash (software displays return empty). */
+    query_render_node(display, egl.render_node, sizeof(egl.render_node));
+    CHECK(egl.render_node[0] == '\0' || strncmp(egl.render_node, "/dev/dri/", 9) == 0);
+    puts("EGL render node resolution passed");
+}
+
 int main(void) {
     EGLDisplay display = eglGetPlatformDisplay(EGL_PLATFORM_SURFACELESS_MESA, EGL_DEFAULT_DISPLAY, NULL);
     if (display == EGL_NO_DISPLAY || !eglInitialize(display, NULL, NULL)) return 77;
+    check_render_node(display);
     check_api(display, false);
     check_api(display, true);
     CHECK(eglTerminate(display));
