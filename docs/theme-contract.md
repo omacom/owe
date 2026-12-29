@@ -12,9 +12,10 @@ It adds no Omarchy-side hooks and edits no packaged file.
   `omarchy hook install theme-set`. It receives the theme slug in `$1`
   and sends `{"cmd":"refresh"}` to the daemon. It does no heavy work.
   The daemon keeps a healthy background playing when its files are unchanged. `owe refresh` adds `"force":true` to reload unchanged files too. Either form leaves an intro playing if the symlink still names the intro's own still.
-- Shell config: `owed` controls `omarchy.background` in `shell.json` at
-  runtime through `omarchy-shell shell setPluginEnabled`. It disables the
-  plugin while a video or GIF plays, and enables it while a still shows.
+- Shell background: `owed` asks the enabled background plugin to stop drawing
+  while a video or GIF plays, and to draw again for a still, through
+  `omarchy-shell background setSuspended`. It never changes `shell.json`, so a
+  clone of `omarchy.background` stays enabled.
   The renderer handles battery posters and still fallback if the shell is unavailable.
 - Lock screen: a consumer can import `Owe.LockFeed` to show the daemon's
   shared video feed. `BackgroundMedia` remains the fallback for stills or
@@ -24,7 +25,7 @@ It adds no Omarchy-side hooks and edits no packaged file.
 
 ## Shell handoff
 
-The daemon manages ownership at runtime: it enables the shell background
+The daemon manages ownership at runtime: it resumes the shell background
 plugin for stills and releases that layer after the video renderer has decoded
 and presented a matching replacement buffer.
 Uninstall re-enables the background plugin in the current `shell.json`.

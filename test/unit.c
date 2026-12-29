@@ -185,15 +185,24 @@ static void test_theme_loop_for(void) {
     rmdir(dir);
 }
 
-static void test_shell_reply_accepted(void) {
-    CHECK(owed_shell_reply_accepted("ok"), "ok is accepted");
-    CHECK(owed_shell_reply_accepted("ok\n"), "ok with newline is accepted");
-    CHECK(owed_shell_reply_accepted(" ok \r\n"), "ok with whitespace is accepted");
-    CHECK(owed_shell_reply_accepted(""), "empty reply is accepted");
-    CHECK(owed_shell_reply_accepted(NULL), "null reply is accepted");
-    CHECK(!owed_shell_reply_accepted("unknown"), "unknown is rejected");
-    CHECK(!owed_shell_reply_accepted("unknown\n"), "unknown with newline is rejected");
-    CHECK(!owed_shell_reply_accepted("error"), "error is rejected");
+static void test_shell_reply_settles(void) {
+    const char *stock = "[{\"id\":\"omarchy.background\",\"enabled\":true,\"clonedFrom\":\"\"},"
+                        "{\"id\":\"me.background\",\"enabled\":false,\"clonedFrom\":\"omarchy.background\"}]";
+    const char *clone = "[{\"id\":\"omarchy.background\",\"enabled\":false,\"clonedFrom\":\"\"},"
+                        "{\"id\":\"me.background\",\"enabled\":true,\"clonedFrom\":\"omarchy.background\"}]";
+    const char *none = "[{\"id\":\"omarchy.background\",\"enabled\":false,\"clonedFrom\":\"\"}]";
+    const char *missing = "Target not found.\n";
+    CHECK(owed_shell_reply_settles(true, "Function not found.\n", NULL), "a clone without suspend still draws");
+    CHECK(owed_shell_reply_settles(false, "Function not found.\n", NULL), "a clone without suspend cannot let go");
+    CHECK(!owed_shell_reply_settles(true, "omarchy-shell is not running\n", NULL), "a missing shell is retried");
+    CHECK(!owed_shell_reply_settles(true, missing, stock), "a loading background is retried for a still");
+    CHECK(!owed_shell_reply_settles(false, missing, stock), "a loading background is retried for a video");
+    CHECK(owed_shell_reply_settles(true, missing, clone), "a loading clone draws by itself");
+    CHECK(owed_shell_reply_settles(false, missing, clone), "a loading clone is suspended when it opens");
+    CHECK(!owed_shell_reply_settles(true, missing, none), "nobody draws the still");
+    CHECK(owed_shell_reply_settles(false, missing, none), "no background is in a video's way");
+    CHECK(!owed_shell_reply_settles(false, missing, "[]"), "an unfinished plugin scan is retried");
+    CHECK(!owed_shell_reply_settles(false, missing, ""), "no plugin list is retried");
 }
 
 int main(void) {
@@ -204,7 +213,7 @@ int main(void) {
     test_config_multiline();
     test_loops_mode();
     test_theme_loop_for();
-    test_shell_reply_accepted();
+    test_shell_reply_settles();
     if (failures == 0) {
         printf("all unit tests passed\n");
         return 0;
