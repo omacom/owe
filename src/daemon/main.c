@@ -44,7 +44,8 @@ owed_app_t *owed_app_get(void) {
 static bool theme_loop_wanted(const owed_app_t *app) {
     return owe_loops_should_play(&app->config,
                                  app->hypr && owed_hypr_animations_off(app->hypr),
-                                 owed_power_on_battery(app->power)) &&
+                                 owed_power_on_battery(app->power),
+                                 owed_power_power_saver(app->power)) &&
            strcmp(app->loop_failed, app->loop_path) != 0;
 }
 
@@ -1361,8 +1362,9 @@ static void finish_media(const char *path, const char *kind) {
  * settled: after a short wait for an intro the shell may still ask for, and
  * never during one. The loop starts and ends on its still. By default
  * ([loops] mode = "auto") it gives way to the still while animations are off,
- * while on battery, since decoding it costs several watts, or when it fails;
- * mode = "on" keeps playing on battery, and mode = "off" keeps the still.
+ * while on battery or in power-saver, since decoding it costs several watts,
+ * or when it fails; mode = "on" keeps playing on battery and in power-saver,
+ * and mode = "off" keeps the still.
  * A failed loop is not retried until the background changes. */
 static void process_theme_loop(void) {
     owed_app_t *app = &g_app;

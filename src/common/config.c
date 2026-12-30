@@ -293,7 +293,8 @@ int owe_config_load_default(owe_config_t *cfg) {
     return 0;
 }
 
-bool owe_loops_should_play(const owe_config_t *cfg, bool animations_off, bool on_battery) {
+bool owe_loops_should_play(const owe_config_t *cfg, bool animations_off, bool on_battery,
+                           bool power_saver) {
     if (!cfg || strcmp(cfg->loops_mode, "off") == 0) {
         return false;
     }
@@ -303,5 +304,5 @@ bool owe_loops_should_play(const owe_config_t *cfg, bool animations_off, bool on
     if (strcmp(cfg->loops_mode, "on") == 0) {
         return true;
     }
-    return !on_battery;
+    return !on_battery && !power_saver;
 }

@@ -155,8 +155,9 @@ It retries the connection after a disconnect while `active` remains true.
 The daemon ends the feed before sleep, when all monitors turn off, or after a still replaces the video.
 The renderer also ends the feed after a successful still decode and requests a desktop redraw.
 Stopping the feed releases its shared-memory and GPU buffers. Manual, idle,
-blocklist and battery pause rules also apply to a locked session; the animation
-override bypasses the automatic rules, but never manual pause, sleep or DPMS.
+blocklist, battery, and `power-saver` pause rules also apply to a locked
+session; the animation override bypasses the automatic rules, but never manual
+pause, sleep or DPMS.
 
 ## Daemon
 
@@ -187,11 +188,12 @@ timeouts and parses JSON with vendored `yyjson`. It never spawns
 `hyprctl` per event. A 2 second tick refreshes monitor state so DPMS
 changes are caught even when Hyprland emits no event.
 
-It uses `sd-bus` for UPower `OnBattery`, logind lock, and
-`PrepareForSleep`. It reads them again when UPower or logind takes its bus
-name, so a bus-activated UPower that answers after the daemon starts, or one
-that restarts, is not missed. When UPower is too slow for the blocking read,
-an asynchronous one picks up the answer whenever it comes. Poster extraction
+It uses `sd-bus` for UPower `OnBattery`, PowerProfiles `ActiveProfile`, logind
+lock, and `PrepareForSleep`. It reads them again when UPower, PowerProfiles, or
+logind takes its bus name, so a bus-activated service that answers after the
+daemon starts, or one that restarts, is not missed. When UPower or PowerProfiles
+is too slow for the blocking read, an asynchronous one picks up the answer
+whenever it comes. Poster extraction
 and GIF transcodes run on a worker thread and report completion through an
 eventfd.
 Cancellation terminates FFmpeg and joins the worker before it frees job memory.

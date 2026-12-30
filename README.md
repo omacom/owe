@@ -11,7 +11,7 @@ It changes no packaged Omarchy file.
 ## Binaries
 
 - `owed` — policy daemon. It watches the background symlink, tracks Hyprland,
-  lock, idle, DPMS, and battery state, and commands the renderer.
+  lock, idle, DPMS, battery, and power-profile state, and commands the renderer.
 - `owe-render` — C renderer. It owns all layer-shell surfaces while a
   moving background plays. It decodes video once through `libmpv` with
   hardware decode and draws N outputs. It draws a poster still as a
@@ -36,7 +36,7 @@ omarchy hook install theme-set /usr/share/owe/10-owe-sync
 ```
 
 The daemon also watches the background symlink directly.
-A still with a theme loop beside it, `loops/<stem>.mp4` next to `<stem>.<ext>`, plays the loop in its place while Hyprland's animations are on and the machine is on AC power; the symlink keeps naming the still, and turning animations off or unplugging goes back to it. Set `[loops] mode` to `"on"` to keep playing on battery or `"off"` to stay on the still.
+A still with a theme loop beside it, `loops/<stem>.mp4` next to `<stem>.<ext>`, plays the loop in its place while Hyprland's animations are on, the machine is on AC power, and the active power profile is not `power-saver`; the symlink keeps naming the still, and turning animations off, unplugging, or switching to `power-saver` goes back to it. Set `[loops] mode` to `"on"` to keep playing on battery and in `power-saver`, or `"off"` to stay on the still.
 The hook requests a refresh after the theme changes. A video that already plays from unchanged files keeps playing.
 
 Or build from source, as below.
@@ -119,7 +119,7 @@ Commands:
 - `{"cmd":"hello"}` — reply `{"status":"ok","version":1}`.
 - `{"cmd":"status"}` — full daemon state: source path and kind, loaded path
   and kind, job and failure state, pause state, reason, Hyprland flags,
-  battery, lock, and renderer liveness.
+  battery, power-saver, lock, and renderer liveness.
 - `{"cmd":"config"}` — effective config values.
 - `{"cmd":"set","path":"/abs/file"}` validates a local file and atomically updates the Omarchy background symlink.
 - `{"cmd":"refresh"}` — re-resolve the symlink and reload when the background changed or playback needs recovery. Add `"force":true` to reload an unchanged background. Either form leaves an intro playing if the symlink still names the intro's own still.
@@ -191,7 +191,7 @@ owe raw '{"cmd":"pause"}'
 
 By default the wallpaper keeps moving. The engine pauses only for real
 interruptions: a fullscreen window, the lock screen, monitor DPMS off,
-and sleep. Reasons in priority order:
+sleep, and the `power-saver` profile. Reasons in priority order:
 
 1. `manual` pause from `owe pause`.
 2. `sleep` pauses playback before suspend.
@@ -205,9 +205,10 @@ and sleep. Reasons in priority order:
    Set `battery_mode = "pause"` to hold the current frame, or
    `battery_mode = "poster"` to show a still poster. `battery_poster = true`
    is the same as poster mode.
-9. `blocklist` while a listed process runs. Off by default.
-10. `fullscreen` applies when fullscreen windows cover all active outputs. Hidden workspaces do not count.
-11. `occupied` applies when all active outputs have visible windows. Off by default, enable with
+9. `power-saver` pauses playback while the active power profile is `power-saver`.
+10. `blocklist` while a listed process runs. Off by default.
+11. `fullscreen` applies when fullscreen windows cover all active outputs. Hidden workspaces do not count.
+12. `occupied` applies when all active outputs have visible windows. Off by default, enable with
    `occupied_workspace = true` to save power on busy desktops.
 
 Idle pauses are optional. Wire the `owe-idle` helper into `hypridle`
@@ -219,8 +220,9 @@ Manual pause, sleep, DPMS off and screensaver still take precedence.
 
 A locked session can keep video moving through the muted lock feed instead
 of the desktop layer. The feed honors manual pause, sleep, DPMS, idle,
-blocklist and battery pause/poster settings. The animation override bypasses
-the automatic rules, but the feed still stops for manual pause, sleep and DPMS.
+blocklist, battery pause/poster settings, and `power-saver`. The animation
+override bypasses the automatic rules, but the feed still stops for manual
+pause, sleep and DPMS.
 Fullscreen and occupied desktop windows do not stop the lock feed.
 A lock screen can import `Owe.LockFeed` and display a `LockFeed` item;
 it should provide its own still fallback when the feed is inactive.
