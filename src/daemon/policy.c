@@ -93,6 +93,12 @@ void owed_policy_recompute(struct owed_policy *p) {
             goto done;
         }
     }
+    if (app->power && owed_power_power_saver(app->power) &&
+        !(*app->loop_still && strcmp(app->config.loops_mode, "on") == 0)) {
+        pause = true;
+        reason = "power-saver";
+        goto done;
+    }
     if (p->blocklisted) {
         pause = true;
         reason = "blocklist";
@@ -138,7 +144,9 @@ bool owed_policy_allows_feed(struct owed_policy *p) {
                          (app->config.battery_poster ||
                           strcmp(app->config.battery_mode, "poster") == 0 ||
                           strcmp(app->config.battery_mode, "pause") == 0);
-    return !p->idle_pause && !p->blocklisted && !battery_pause;
+    bool power_saver_pause = owed_power_power_saver(app->power) &&
+                             !(*app->loop_still && strcmp(app->config.loops_mode, "on") == 0);
+    return !p->idle_pause && !p->blocklisted && !battery_pause && !power_saver_pause;
 }
 
 const char *owed_policy_reason(struct owed_policy *p) {

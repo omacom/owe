@@ -15,8 +15,9 @@ battery_mode = "play"
 blocklist = []
 
 [loops]
-# Theme loop playback: "auto" plays on AC power and falls back to the still on
-# battery, "on" plays on battery too, and "off" keeps the still.
+# Theme loop playback: "auto" plays on AC power outside power-saver and falls
+# back to the still on battery or in power-saver, "on" plays regardless of
+# battery or power-saver, and "off" keeps the still.
 mode = "auto"
 
 [transcode]

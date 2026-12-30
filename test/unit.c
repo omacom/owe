@@ -136,24 +136,27 @@ static void test_loops_mode(void) {
     FILE *f;
     CHECK(fd >= 0, "mkstemp loops mode");
     owe_config_defaults(&cfg);
-    CHECK(owe_loops_should_play(&cfg, false, false), "auto plays on AC");
-    CHECK(!owe_loops_should_play(&cfg, false, true), "auto pauses on battery");
-    CHECK(!owe_loops_should_play(&cfg, true, false), "auto respects animations off");
+    CHECK(owe_loops_should_play(&cfg, false, false, false), "auto plays on AC");
+    CHECK(!owe_loops_should_play(&cfg, false, true, false), "auto pauses on battery");
+    CHECK(!owe_loops_should_play(&cfg, false, false, true), "auto pauses in power-saver");
+    CHECK(!owe_loops_should_play(&cfg, true, false, false), "auto respects animations off");
 
     f = fdopen(fd, "w");
     fprintf(f, "[loops]\nmode = \"on\"\n");
     fclose(f);
     CHECK(owe_config_load(&cfg, path) == 0, "loops mode on loads");
-    CHECK(owe_loops_should_play(&cfg, false, false), "on plays on AC");
-    CHECK(owe_loops_should_play(&cfg, false, true), "on plays on battery");
-    CHECK(!owe_loops_should_play(&cfg, true, true), "on respects animations off");
+    CHECK(owe_loops_should_play(&cfg, false, false, false), "on plays on AC");
+    CHECK(owe_loops_should_play(&cfg, false, true, false), "on plays on battery");
+    CHECK(owe_loops_should_play(&cfg, false, false, true), "on plays in power-saver");
+    CHECK(!owe_loops_should_play(&cfg, true, true, true), "on respects animations off");
 
     f = fopen(path, "w");
     fprintf(f, "[loops]\nmode = \"off\"\n");
     fclose(f);
     CHECK(owe_config_load(&cfg, path) == 0, "loops mode off loads");
-    CHECK(!owe_loops_should_play(&cfg, false, false), "off stays on still on AC");
-    CHECK(!owe_loops_should_play(&cfg, false, true), "off stays on still on battery");
+    CHECK(!owe_loops_should_play(&cfg, false, false, false), "off stays on still on AC");
+    CHECK(!owe_loops_should_play(&cfg, false, true, false), "off stays on still on battery");
+    CHECK(!owe_loops_should_play(&cfg, false, false, true), "off stays on still in power-saver");
 
     f = fopen(path, "w");
     fprintf(f, "[loops]\nmode = \"bogus\"\n");

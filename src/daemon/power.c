@@ -16,6 +16,7 @@ struct owed_power {
     sd_bus_slot *session_signals;
     int64_t retry_at_ms;
     bool on_battery;
+    bool power_saver;
     bool locked;
     bool sleeping;
 };
@@ -38,6 +39,13 @@ static int properties(sd_bus_message *m, void *userdata, sd_bus_error *error) {
             sd_bus_message_exit_container(m);
             changed |= *field != (bool)value;
             *field = value;
+        } else if (!strcmp(iface, "org.freedesktop.UPower.PowerProfiles") && !strcmp(key, "ActiveProfile")) {
+            const char *value;
+            if (sd_bus_message_enter_container(m, 'v', "s") < 0 || sd_bus_message_read(m, "s", &value) < 0) return 0;
+            sd_bus_message_exit_container(m);
+            bool saver = !strcmp(value, "power-saver");
+            changed |= p->power_saver != saver;
+            p->power_saver = saver;
         } else {
             sd_bus_message_skip(m, "v");
         }
@@ -113,6 +121,47 @@ static bool refresh_battery(struct owed_power *p) {
     return true;
 }
 
+static int power_profile_reply(sd_bus_message *m, void *userdata, sd_bus_error *error) {
+    struct owed_power *p = userdata;
+    const char *value;
+    (void)error;
+    if (sd_bus_message_read(m, "v", "s", &value) > 0) {
+        bool saver = !strcmp(value, "power-saver");
+        if (p->power_saver != saver) {
+            p->power_saver = saver;
+            owed_app_on_policy_changed();
+        }
+    }
+    return 0;
+}
+
+static bool refresh_power_profile(struct owed_power *p) {
+    char *profile = NULL;
+    int rc = sd_bus_get_property_string(p->system, "org.freedesktop.UPower.PowerProfiles",
+                                        "/org/freedesktop/UPower/PowerProfiles",
+                                        "org.freedesktop.UPower.PowerProfiles", "ActiveProfile",
+                                        NULL, &profile);
+    if (rc == -ETIMEDOUT) {
+        sd_bus_message *m = NULL;
+        if (sd_bus_message_new_method_call(p->system, &m, "org.freedesktop.UPower.PowerProfiles",
+                                           "/org/freedesktop/UPower/PowerProfiles",
+                                           "org.freedesktop.DBus.Properties", "Get") >= 0 &&
+            sd_bus_message_append(m, "ss", "org.freedesktop.UPower.PowerProfiles",
+                                  "ActiveProfile") >= 0)
+            sd_bus_call_async(p->system, NULL, m, power_profile_reply, p, UINT64_MAX);
+        sd_bus_message_unref(m);
+    }
+    if (rc < 0 || !profile) {
+        free(profile);
+        return false;
+    }
+    bool saver = !strcmp(profile, "power-saver");
+    free(profile);
+    if (p->power_saver == saver) return false;
+    p->power_saver = saver;
+    return true;
+}
+
 static bool refresh_logind(struct owed_power *p) {
     bool changed = get_property(p, "org.freedesktop.login1", "/org/freedesktop/login1",
                                 "org.freedesktop.login1.Manager", "PreparingForSleep", &p->sleeping);
@@ -145,13 +194,19 @@ static int owner_changed(sd_bus_message *m, void *userdata, sd_bus_error *error)
     const char *name, *new_owner;
     (void)error;
     if (sd_bus_message_read(m, "sss", &name, NULL, &new_owner) <= 0 || !*new_owner) return 0;
-    bool changed = !strcmp(name, "org.freedesktop.UPower") ? refresh_battery(p) : refresh_logind(p);
+    bool changed = false;
+    if (!strcmp(name, "org.freedesktop.UPower"))
+        changed = refresh_battery(p);
+    else if (!strcmp(name, "org.freedesktop.UPower.PowerProfiles"))
+        changed = refresh_power_profile(p);
+    else if (!strcmp(name, "org.freedesktop.login1"))
+        changed = refresh_logind(p);
     if (changed) owed_app_on_policy_changed();
     return 0;
 }
 
 static void watch_owner(struct owed_power *p, const char *service) {
-    char match[128];
+    char match[160];
     snprintf(match, sizeof match,
              "type='signal',sender='org.freedesktop.DBus',member='NameOwnerChanged',arg0='%s'", service);
     sd_bus_add_match(p->system, NULL, match, owner_changed, p);
@@ -168,13 +223,18 @@ static void connect_system(struct owed_power *p) {
     if (sd_bus_open_system(&p->system) < 0) return;
     sd_bus_set_method_call_timeout(p->system, 500000);
     watch_owner(p, "org.freedesktop.UPower");
+    watch_owner(p, "org.freedesktop.UPower.PowerProfiles");
     watch_owner(p, "org.freedesktop.login1");
     sd_bus_match_signal(p->system, NULL, "org.freedesktop.UPower", "/org/freedesktop/UPower",
+                        "org.freedesktop.DBus.Properties", "PropertiesChanged", properties, p);
+    sd_bus_match_signal(p->system, NULL, "org.freedesktop.UPower.PowerProfiles",
+                        "/org/freedesktop/UPower/PowerProfiles",
                         "org.freedesktop.DBus.Properties", "PropertiesChanged", properties, p);
     sd_bus_match_signal(p->system, NULL, "org.freedesktop.login1", "/org/freedesktop/login1",
                         "org.freedesktop.login1.Manager", "PrepareForSleep", sleep_signal, p);
 
     refresh_battery(p);
+    refresh_power_profile(p);
     refresh_logind(p);
 }
 
@@ -213,5 +273,6 @@ int owed_power_poll(struct owed_power *p) {
     return 0;
 }
 bool owed_power_on_battery(struct owed_power *p) { return p && p->on_battery; }
+bool owed_power_power_saver(struct owed_power *p) { return p && p->power_saver; }
 bool owed_power_locked(struct owed_power *p) { return p && p->locked; }
 bool owed_power_sleeping(struct owed_power *p) { return p && p->sleeping; }

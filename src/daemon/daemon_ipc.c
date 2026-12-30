@@ -68,7 +68,7 @@ static void handle_status(struct owe_ipc_client *c) {
              "\"job_running\":%s,\"failed_path\":%s,\"media_ready\":%s,\"engine\":\"%s\","
              "\"paused\":%s,\"reason\":\"%s\",\"always_animate\":%s,\"manual_pause\":%s,\"idle_pause\":%s,"
              "\"fullscreen\":%s,\"screensaver\":%s,\"window_visible\":%s,\"monitors_off\":%s,\"monitor_count\":%d,"
-             "\"on_battery\":%s,\"locked\":%s,\"render_alive\":%s,"
+             "\"on_battery\":%s,\"power_saver\":%s,\"locked\":%s,\"render_alive\":%s,"
              "\"intro\":%s,\"intro_result\":\"%s\",\"drm_dpms\":%s}",
              source, app->source_kind, loaded, app->loaded_kind,
               app->job ? "true" : "false", failed, app->media_ready ? "true" : "false",
@@ -84,6 +84,7 @@ static void handle_status(struct owe_ipc_client *c) {
              app->hypr && owed_hypr_all_monitors_off(app->hypr) ? "true" : "false",
              app->hypr ? owed_hypr_monitor_count(app->hypr) : 0,
              app->power && owed_power_on_battery(app->power) ? "true" : "false",
+             app->power && owed_power_power_saver(app->power) ? "true" : "false",
              (app->power && owed_power_locked(app->power)) ||
                      (app->hypr && owed_hypr_locked(app->hypr))
                  ? "true"

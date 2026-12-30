@@ -4,7 +4,7 @@
 
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #x); exit(1); } } while (0)
 
-struct owed_power { bool locked; bool sleeping; bool battery; int fd; int64_t retry_at; };
+struct owed_power { bool locked; bool sleeping; bool battery; bool power_saver; int fd; int64_t retry_at; };
 struct owed_hypr { bool locked; bool off; bool fullscreen; bool screensaver; int event_fd; int monitor_refreshes; };
 struct owed_supervisor { int starts; int stops; bool feeding; bool paused; bool fail_start; bool fail_load; int loads; bool down; bool last_hold; bool late_ready; };
 static char covered_names[1024];
@@ -36,6 +36,7 @@ int owed_supervisor_send(struct owed_supervisor *s, const char *line, char *repl
 bool owed_power_locked(struct owed_power *p) { return p && p->locked; }
 bool owed_power_sleeping(struct owed_power *p) { return p && p->sleeping; }
 bool owed_power_on_battery(struct owed_power *p) { return p && p->battery; }
+bool owed_power_power_saver(struct owed_power *p) { return p && p->power_saver; }
 int owed_power_fd_system(struct owed_power *p) { return p ? p->fd : -1; }
 int64_t owed_power_retry_at_ms(struct owed_power *p) { return p && p->fd < 0 ? p->retry_at : 0; }
 bool owed_hypr_locked(struct owed_hypr *h) { return h && h->locked; }
@@ -252,6 +253,48 @@ int main(void) {
     power.battery = false;
     owed_policy_recompute(g_app.policy);
     CHECK(!owed_policy_should_poster(g_app.policy));
+
+    /* Power-saver pauses standalone playback and stops the lock feed, yields to
+     * always-animate, and leaves battery poster priority intact on battery. */
+    strcpy(g_app.config.battery_mode, "play");
+    finish_media("/video.mp4", "video");
+    power.power_saver = true;
+    apply();
+    CHECK(owed_policy_should_pause(g_app.policy));
+    CHECK(!owed_policy_should_poster(g_app.policy));
+    CHECK(strcmp(owed_policy_reason(g_app.policy), "power-saver") == 0);
+    CHECK(renderer.paused && !renderer.feeding);
+    g_app.always_animate = true;
+    apply();
+    CHECK(!owed_policy_should_pause(g_app.policy));
+    CHECK(strcmp(owed_policy_reason(g_app.policy), "always-animate") == 0);
+    CHECK(!renderer.paused);
+    g_app.always_animate = false;
+    power.locked = true;
+    apply();
+    CHECK(!renderer.feeding && renderer.paused);
+    g_app.always_animate = true;
+    apply();
+    CHECK(renderer.feeding && !renderer.paused);
+    g_app.always_animate = false;
+    power.power_saver = false;
+    apply();
+    CHECK(renderer.feeding && !renderer.paused);
+    power.locked = false;
+    power.battery = true;
+    power.power_saver = true;
+    strcpy(g_app.config.battery_mode, "poster");
+    owed_policy_recompute(g_app.policy);
+    CHECK(owed_policy_should_pause(g_app.policy) && owed_policy_should_poster(g_app.policy));
+    CHECK(strcmp(owed_policy_reason(g_app.policy), "battery") == 0);
+    strcpy(g_app.config.battery_mode, "play");
+    owed_policy_recompute(g_app.policy);
+    CHECK(owed_policy_should_pause(g_app.policy) && !owed_policy_should_poster(g_app.policy));
+    CHECK(strcmp(owed_policy_reason(g_app.policy), "power-saver") == 0);
+    power.battery = false;
+    power.power_saver = false;
+    strcpy(g_app.config.battery_mode, "poster");
+    owed_policy_recompute(g_app.policy);
 
     /* A still background belongs to the shell and never starts the renderer. */
     renderer.starts = 0;
@@ -1137,20 +1180,27 @@ int main(void) {
         /* Connected IPC client bounds timeout for idle client expiry. */
         CHECK(daemon_poll_timeout_ms(now, 0, false, true) == 1000);
 
-        /* Theme loop delay follows [loops] mode: auto wakes on AC only,
-         * on wakes on battery too, and off stays asleep even on AC. */
+        /* Theme loop delay follows [loops] mode: auto wakes on AC outside
+         * power-saver only, on wakes on battery and power-saver too, and off
+         * stays asleep even on AC. */
         strcpy(g_app.loop_path, "/loop.mp4");
         g_app.loop_at_ms = now + 750;
         CHECK(daemon_poll_timeout_ms(now, 0, false, false) == 750);
         power.battery = true;
         CHECK(daemon_poll_timeout_ms(now, 0, false, false) == -1);
+        power.battery = false;
+        power.power_saver = true;
+        CHECK(daemon_poll_timeout_ms(now, 0, false, false) == -1);
         strcpy(g_app.config.loops_mode, "on");
+        CHECK(daemon_poll_timeout_ms(now, 0, false, false) == 750);
+        power.power_saver = false;
+        power.battery = true;
         CHECK(daemon_poll_timeout_ms(now, 0, false, false) == 750);
         power.battery = false;
         strcpy(g_app.config.loops_mode, "off");
         CHECK(daemon_poll_timeout_ms(now, 0, false, false) == -1);
 
-        /* process_theme_loop respects [loops] mode across battery and AC. */
+        /* process_theme_loop respects [loops] mode across battery, power-saver, and AC. */
         g_app.loop_at_ms = monotonic_ms() - 1;
         strcpy(g_app.source_path, "/still.png");
         strcpy(g_app.source_kind, "still");
@@ -1160,7 +1210,26 @@ int main(void) {
         power.battery = true;
         process_theme_loop();
         CHECK(strcmp(g_app.source_path, "/still.png") == 0 && !*g_app.loop_still);
+        power.battery = false;
+        power.power_saver = true;
+        process_theme_loop();
+        CHECK(strcmp(g_app.source_path, "/still.png") == 0 && !*g_app.loop_still);
+        power.power_saver = false;
+        process_theme_loop();
+        CHECK(strcmp(g_app.source_path, "/loop.mp4") == 0 &&
+              strcmp(g_app.loop_still, "/still.png") == 0 &&
+              !owed_policy_should_pause(g_app.policy));
+        power.power_saver = true;
+        process_theme_loop();
+        CHECK(strcmp(g_app.source_path, "/still.png") == 0 && !*g_app.loop_still);
         strcpy(g_app.config.loops_mode, "on");
+        process_theme_loop();
+        CHECK(strcmp(g_app.source_path, "/loop.mp4") == 0 &&
+              strcmp(g_app.loop_still, "/still.png") == 0 &&
+              !owed_policy_should_pause(g_app.policy) &&
+              !owed_policy_should_poster(g_app.policy));
+        power.power_saver = false;
+        power.battery = true;
         process_theme_loop();
         CHECK(strcmp(g_app.source_path, "/loop.mp4") == 0 &&
               strcmp(g_app.loop_still, "/still.png") == 0 &&
