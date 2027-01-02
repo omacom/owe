@@ -156,8 +156,7 @@ def read_commands(path):
         data = path.read_bytes()
     except FileNotFoundError:
         return []
-    head, sep, _ = data.rpartition(b"\n")
-    return [json.loads(line) for line in head.splitlines()] if sep else []
+    return [json.loads(line) for line in data.split(b"\n")[:-1]]
 
 
 def check(condition, message, detail=""):
