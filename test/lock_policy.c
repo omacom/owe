@@ -859,6 +859,56 @@ int main(void) {
         strcpy(supervisor_reply, "{\"status\":\"ok\",\"ready\":true}");
         owed_app_poll_intro();
         CHECK(!g_app.intro_hold && !g_app.intro_hold_until_ms);
+        /* Asked to play after intro-hold was sent, while still preparing or
+         * waiting for a busy shell to let go: stay paused behind the shell,
+         * retry handoff immediately, and send intro-start only once the shell
+         * releases. */
+        owed_app_stop_intro("intro cancelled");
+        g_app.engine = OWE_ENGINE_NONE;
+        g_app.shell_enabled = -1;
+        strcpy(supervisor_reply, "{\"status\":\"ok\"}");
+        CHECK(prepare_intro(prepared, true) == 0);
+        g_app.login_intro_until_ms = monotonic_ms() + LOGIN_INTRO_WAIT_MS;
+        CHECK(owed_app_start_intro(prepared, false, true) == 0);
+        owed_app_poll_intro();
+        CHECK(strstr(supervisor_last, "intro-hold") != NULL && g_app.intro_held);
+        strcpy(supervisor_reply, "{\"status\":\"ok\",\"ready\":true}");
+        shell_plugin_fail = true;
+        owed_app_poll_intro();
+        CHECK(g_app.intro_phase == OWE_INTRO_PREPARING && g_app.intro_handoff_retry_at_ms > 0);
+        supervisor_last[0] = '\0';
+        CHECK(owed_app_play_intro() == 0 && !g_app.intro_hold && g_app.intro_held);
+        CHECK(g_app.intro_handoff_retry_at_ms == 0);
+        CHECK(supervisor_last[0] == '\0');
+        CHECK(owed_app_play_intro() == 1);
+        /* Still busy: keeps waiting without unpausing behind the shell. */
+        owed_app_poll_intro();
+        CHECK(g_app.intro_phase == OWE_INTRO_PREPARING && g_app.intro_held);
+        CHECK(strstr(supervisor_last, "intro-start") == NULL);
+        /* Shell lets go: now intro-start unpauses from frame 1. */
+        shell_plugin_fail = false;
+        g_app.intro_handoff_retry_at_ms = 0;
+        owed_app_poll_intro();
+        CHECK(g_app.engine == OWE_ENGINE_RENDERER && g_app.intro_phase == OWE_INTRO_PLAYING);
+        CHECK(!g_app.intro_held && !g_app.intro_hold && !g_app.intro_hold_until_ms);
+        CHECK(strstr(supervisor_last, "intro-start") != NULL);
+        /* If intro-start fails after deferred unhold, the intro ends cleanly
+         * instead of staying paused until timeout. */
+        owed_app_stop_intro("intro cancelled");
+        g_app.engine = OWE_ENGINE_NONE;
+        g_app.shell_enabled = -1;
+        g_app.renderer_retry_at_ms = 0;
+        strcpy(supervisor_reply, "{\"status\":\"ok\"}");
+        CHECK(prepare_intro(prepared, true) == 0);
+        g_app.login_intro_until_ms = monotonic_ms() + LOGIN_INTRO_WAIT_MS;
+        CHECK(owed_app_start_intro(prepared, false, true) == 0);
+        owed_app_poll_intro();
+        CHECK(owed_app_play_intro() == 0 && !g_app.intro_hold && g_app.intro_held);
+        strcpy(supervisor_reply, "{\"status\":\"ok\",\"ready\":true}");
+        supervisor_fail_cmd = "intro-start";
+        owed_app_poll_intro();
+        supervisor_fail_cmd = NULL;
+        CHECK(!g_app.intro_active && !g_app.intro_held && strcmp(g_app.intro_result, "error") == 0);
         /* Stopped while held, nothing plays it afterwards. */
         owed_app_stop_intro("intro cancelled");
         g_app.engine = OWE_ENGINE_NONE;

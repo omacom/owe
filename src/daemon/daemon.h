@@ -138,6 +138,8 @@ typedef struct owed_app {
     int64_t intro_handoff_retry_at_ms;
     /* The playing clip is paused while the shell holds its still. */
     bool intro_handoff_paused;
+    /* The renderer accepted intro-hold and stays paused until intro-start. */
+    bool intro_held;
     int64_t intro_phase_deadline_ms;
     unsigned long source_generation;
 } owed_app_t;
