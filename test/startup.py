@@ -8,7 +8,7 @@ import sys
 import tempfile
 import time
 
-from daemon import MOCK, call
+from daemon import MOCK, call, read_commands
 
 binary = Path(sys.argv[1]).resolve()
 
@@ -59,7 +59,7 @@ for selected, intro, then in cases:
         shell_log = root / 'shell.log'
 
         def sent():
-            return [json.loads(line) for line in commands.read_text().splitlines()] if commands.exists() else []
+            return read_commands(commands)
 
         def shell_calls():
             return shell_log.read_text().splitlines() if shell_log.exists() else []
