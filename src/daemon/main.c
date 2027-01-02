@@ -636,6 +636,7 @@ static void intro_finish(const char *error) {
     app->intro_active = 0;
     app->intro_release_first = 0;
     app->intro_hold = 0;
+    app->intro_held = false;
     app->intro_hold_until_ms = 0;
     app->intro_phase = OWE_INTRO_IDLE;
     app->intro_deadline_ms = 0;
@@ -892,6 +893,7 @@ int owed_app_start_intro(const char *path, bool from_still, bool hold) {
     /* Only a login intro released first can wait on its first frame: anything
      * else is already moving by the time it shows. */
     app->intro_hold = hold && prepared && login;
+    app->intro_held = false;
     app->intro_hold_until_ms = 0;
     app->intro_phase = OWE_INTRO_PREPARING;
     app->intro_shown = false;
@@ -923,24 +925,31 @@ fail:
     return -1;
 }
 
+static int intro_start_prepared(void) {
+    owed_app_t *app = &g_app;
+    char reply[8192];
+    const char *cmd = app->intro_hold ? "{\"cmd\":\"intro-hold\"}" : "{\"cmd\":\"intro-start\"}";
+    if (owed_supervisor_send(app->supervisor, cmd, reply, sizeof(reply)) != 0 || !owe_json_ok(reply)) {
+        intro_finish("intro start failed");
+        return -1;
+    }
+    app->intro_held = app->intro_hold != 0;
+    return 0;
+}
+
 /* Plays an intro held on its first frame: 0 when it plays or will once the
  * shell lets go, 1 when nothing is held, -1 when the renderer refused. */
 int owed_app_play_intro(void) {
     owed_app_t *app = &g_app;
-    char reply[8192];
     if (!app->intro_active || !app->intro_hold) return 1;
-    if (app->intro_release_first) {
+    app->intro_hold = 0;
+    if (app->intro_phase == OWE_INTRO_PREPARING) {
         /* Not shown yet: start it as soon as the shell has let go. */
-        app->intro_hold = 0;
+        app->intro_handoff_retry_at_ms = 0;
         return 0;
     }
-    app->intro_hold = 0;
     app->intro_hold_until_ms = 0;
-    if (owed_supervisor_send(app->supervisor, "{\"cmd\":\"intro-start\"}", reply, sizeof(reply)) != 0 ||
-        !owe_json_ok(reply)) {
-        intro_finish("intro start failed");
-        return -1;
-    }
+    if (intro_start_prepared() != 0) return -1;
     OWE_INFO("intro playing: %s", app->intro_path);
     return 0;
 }
@@ -979,7 +988,7 @@ static void intro_handoff_wait(void) {
  * than the clip runs. It is hidden until then, so the pause never shows. */
 static void intro_handoff_hold(void) {
     owed_app_t *app = &g_app;
-    if (!app->intro_hold && !app->intro_handoff_paused &&
+    if (!app->intro_held && !app->intro_handoff_paused &&
         owed_supervisor_send(app->supervisor, "{\"cmd\":\"pause\"}", NULL, 0) == 0) {
         app->intro_handoff_paused = true;
     }
@@ -1043,12 +1052,7 @@ void owed_app_poll_intro(void) {
          * can draw frame 1 immediately in parallel with shell startup without
          * losing opening frames behind the cover. */
         app->intro_release_first = 0;
-        if (owed_supervisor_send(app->supervisor, app->intro_hold ? "{\"cmd\":\"intro-hold\"}" : "{\"cmd\":\"intro-start\"}",
-                                 reply, sizeof(reply)) != 0 ||
-            !owe_json_ok(reply)) {
-            intro_finish("intro start failed");
-            return;
-        }
+        if (intro_start_prepared() != 0) return;
         app->intro_phase_deadline_ms = monotonic_ms() + INTRO_PREPARE_TIMEOUT_MS;
         return;
     }
@@ -1081,6 +1085,10 @@ void owed_app_poll_intro(void) {
                 return;
             }
             intro_handoff_done();
+            if (app->intro_held && !app->intro_hold && intro_start_prepared() != 0) {
+                yyjson_doc_free(status_doc);
+                return;
+            }
             app->intro_phase = OWE_INTRO_PLAYING;
             app->intro_phase_deadline_ms = 0;
             check_intro_shown(status_doc);
